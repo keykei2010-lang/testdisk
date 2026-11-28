@@ -44,7 +44,7 @@
       ]
     },
     "portable": {
-      "requestExecutionLevel": "requireAdministrator"
+      "requestExecutionLevel": "admin"
     },
     "directories": {
       "output": "release"

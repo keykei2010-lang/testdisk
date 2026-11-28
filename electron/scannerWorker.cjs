@@ -108,10 +108,24 @@ function checkRangeAllocation(absOffset, sizeBytes, unallocatedOnly, allocatedBi
   return { anyAllocated: false, allVerified };
 }
 
+const FIRST_BYTE_MAGIC = new Uint8Array(256);
+for (const b of [
+  0xff, 0x89, 0x47, 0x42, 0x38, 0x76, 0x44, 0x46, 0x49, 0x4d, 0x1a, 0x52, 0x30,
+  0x06, 0x25, 0x50, 0xd0, 0x21, 0x7b, 0x53, 0x66, 0x4f, 0x37, 0x1f, 0xfd, 0x28,
+  0x04, 0x67, 0x41, 0x45, 0x4c, 0x0a, 0xd4, 0xa1, 0x03, 0x00, 0x77,
+]) {
+  FIRST_BYTE_MAGIC[b] = 1;
+}
+
 function isSectorAllZero(buf, offset) {
   const end = Math.min(buf.length, offset + 512);
-  for (let i = offset; i + 8 <= end; i += 8) {
-    if (buf.readBigUInt64LE(i) !== 0n) return false;
+  let i = offset;
+  while (i + 4 <= end) {
+    if (buf.readUInt32LE(i) !== 0) return false;
+    i += 4;
+  }
+  while (i < end) {
+    if (buf[i++] !== 0) return false;
   }
   return true;
 }
@@ -541,15 +555,20 @@ async function scanRange({
     ? normalizeSectorSize(requestedSectorSize)
     : detectSectorSizeSync(fd);
   const scanStep = Math.max(512, Number(step) || 512);
-  const chunkSize = 4 * 1024 * 1024;
-  const chunkBuf = Buffer.allocUnsafe(chunkSize);
   const cursorStart = Math.max(0, Math.floor(rangeStart / scanStep) * scanStep);
-  let cursor = cursorStart;
   const expectedBytes = Math.max(0, Math.min(totalLimitBytes, rangeEnd) - cursorStart);
+  const maxChunkCap = 16 * 1024 * 1024;
+  const chunkSize = Math.min(
+    maxChunkCap,
+    Math.max(64 * 1024, Math.ceil(Math.max(sectorSize, expectedBytes) / sectorSize) * sectorSize),
+  );
+  const chunkBuf = Buffer.allocUnsafe(chunkSize);
+  let cursor = cursorStart;
   let totalBytesScanned = 0;
   let cancelled = false;
   let readErrorEmitted = false;
   let fileSeq = 1;
+  let chunkCounter = 0;
   let unverifiedCoverage = Boolean(unallocatedOnly && (!allocatedBitmaps || allocatedBitmaps.length === 0));
   let totalSkippedSectors = 0;
   let totalSkippedBytes = 0;
@@ -604,7 +623,7 @@ async function scanRange({
       const batch = [];
 
       while (local + 16 <= n && cursor + local < rangeEnd) {
-        if (checkCtrlSync(ctrl)) {
+        if ((local & 65535) === 0 && checkCtrlSync(ctrl)) {
           cancelled = true;
           break;
         }
@@ -630,16 +649,33 @@ async function scanRange({
         }
 
         const b0 = chunkBuf[local];
+        const b4 = chunkBuf[local + 4];
+        const isFtypAt4 =
+          b4 === 0x66 &&
+          chunkBuf[local + 5] === 0x74 &&
+          chunkBuf[local + 6] === 0x79 &&
+          chunkBuf[local + 7] === 0x70;
+        const hasUstarAt257 =
+          local + 265 <= n && chunkBuf[local + 257] === 0x75 && chunkBuf[local + 258] === 0x73;
+        if (FIRST_BYTE_MAGIC[b0] === 0 && !isFtypAt4 && !hasUstarAt257) {
+          local += scanStep;
+          continue;
+        }
+
         const b1 = chunkBuf[local + 1];
         const b2 = chunkBuf[local + 2];
         const b3 = chunkBuf[local + 3];
-        const b4 = chunkBuf[local + 4];
         const avail = Math.max(0, totalLimitBytes - absOffset);
 
         let matchedExt = null;
         let measured = null;
 
-        if (b0 === 0xff && b1 === 0xd8 && b2 === 0xff && [0xe0, 0xe1, 0xe2, 0xdb, 0xee, 0xc0, 0xc2].includes(b3)) {
+        if (
+          b0 === 0xff &&
+          b1 === 0xd8 &&
+          b2 === 0xff &&
+          (b3 === 0xe0 || b3 === 0xe1 || b3 === 0xe2 || b3 === 0xdb || b3 === 0xee || b3 === 0xc0 || b3 === 0xc2)
+        ) {
           matchedExt = 'jpg';
           measured = measureJpgFromFd(fd, absOffset, totalLimitBytes, sectorSize, ctrl);
         } else if (b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47 && b4 === 0x0d) {
@@ -651,7 +687,11 @@ async function scanRange({
         } else if (b0 === 0x42 && b1 === 0x4d && local + 18 <= n) {
           const bfSize = chunkBuf.readUInt32LE(local + 2);
           const dibSize = chunkBuf.readUInt32LE(local + 14);
-          if (bfSize > 54 && bfSize < 100 * 1024 * 1024 && [12, 40, 52, 56, 108, 124].includes(dibSize)) {
+          if (
+            bfSize > 54 &&
+            bfSize < 100 * 1024 * 1024 &&
+            (dibSize === 12 || dibSize === 40 || dibSize === 52 || dibSize === 56 || dibSize === 108 || dibSize === 124)
+          ) {
             matchedExt = 'bmp';
             measured = { size: Math.min(bfSize, avail), truncated: bfSize > avail, sizeEstimated: false };
           }
@@ -908,8 +948,15 @@ async function scanRange({
           const pad = String(fileSeq).padStart(5, '0');
           const filename = `${matchedExt.toUpperCase()}_W${workerIndex}_${pad}.${matchedExt}`;
           const headerLen = Math.min(65536, measured.size);
-          const hdrSample = Buffer.allocUnsafe(headerLen);
-          const hRead = safeReadAligned(fd, hdrSample, 0, headerLen, absOffset, sectorSize);
+          let hdrSample;
+          let hRead = 0;
+          if (local + headerLen <= n) {
+            hdrSample = Buffer.from(chunkBuf.subarray(local, local + headerLen));
+            hRead = headerLen;
+          } else {
+            hdrSample = Buffer.allocUnsafe(headerLen);
+            hRead = safeReadAligned(fd, hdrSample, 0, headerLen, absOffset, sectorSize);
+          }
           const discoveryCrc32 = computeCrc32Buf(hdrSample, hRead);
           const isEstimated = Boolean(measured.sizeEstimated);
           const isTruncated = Boolean(measured.truncated || isEstimated);
@@ -968,7 +1015,10 @@ async function scanRange({
         break;
       }
 
-      await new Promise((r) => setTimeout(r, 0));
+      chunkCounter++;
+      if ((chunkCounter & 7) === 0) {
+        await new Promise((r) => setImmediate(r));
+      }
     }
 
     const earlyEof = !cancelled && cursor < Math.min(totalLimitBytes, rangeEnd);

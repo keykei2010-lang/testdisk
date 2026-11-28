@@ -161,8 +161,10 @@ export function computeRecoveryLikelihood(params: {
     chance = 98;
     reason = 'Deleted filesystem entry verified intact via cluster bitmap (0 clusters overwritten)';
   } else if (repaired) {
-    chance = 86;
-    reason = 'Structural footer/header patched for recovery';
+    chance = sizeEstimated ? 72 : 86;
+    reason = sizeEstimated
+      ? 'Structural header/footer patched, but original carve size was estimated'
+      : 'Structural footer/header patched for recovery';
   } else if (sizeEstimated) {
     chance = hasRichMeta ? 72 : 66;
     if (inUnallocated) chance -= 5;

@@ -21,7 +21,7 @@ import {
   ExplorerFileItem,
   SelectedTreeNode,
   TreeMode,
-  itemMatchesNode,
+  extractFolderSegments,
   treeNodeKey,
 } from '../engine/explorerTypes';
 import { buildFolderTreeForPartition, FolderTreeNode } from '../engine/folderTree';
@@ -202,7 +202,7 @@ const FolderSubtree: React.FC<FolderSubtreeProps> = ({
   );
 };
 
-export const ExplorerSidebar: React.FC<ExplorerSidebarProps> = ({
+export const ExplorerSidebar: React.FC<ExplorerSidebarProps> = React.memo(({
   treeMode,
   onChangeTreeMode,
   selectedNode,
@@ -221,58 +221,93 @@ export const ExplorerSidebar: React.FC<ExplorerSidebarProps> = ({
 
   const selectedKey = treeNodeKey(selectedNode);
 
-  const typeStats = useMemo(() => {
+  const sidebarMetrics = useMemo(() => {
     const byFamily = new Map<FileFamily, Map<string, number>>();
     for (const fam of FAMILY_ORDER) {
       byFamily.set(fam, new Map());
     }
+    const countsByKey = new Map<string, { total: number; checked: number }>();
+    const bump = (key: string, isChecked: boolean) => {
+      let cur = countsByKey.get(key);
+      if (!cur) {
+        cur = { total: 0, checked: 0 };
+        countsByKey.set(key, cur);
+      }
+      cur.total++;
+      if (isChecked) cur.checked++;
+    };
+
+    const isPathMode = treeMode === 'path';
     for (const item of allItems) {
+      const isChecked = checkedIds.has(item.id);
       const extMap = byFamily.get(item.family);
       if (extMap) {
         extMap.set(item.extension, (extMap.get(item.extension) ?? 0) + 1);
       }
+      bump(`type:fam:${item.family}`, isChecked);
+      bump(`type:ext:${item.family}:${item.extension}`, isChecked);
+
+      if (item.sourceKind === 'carved' || item.sourceKind === 'ntfs-mft') {
+        bump('path:root', isChecked);
+        bump(`path:part:${item.partitionId}`, isChecked);
+        if (item.partitionId === 'unallocated') {
+          bump('path:unalloc', isChecked);
+        }
+      }
+      if (item.sourceKind === 'ntfs-mft') {
+        bump('path:ntfs-mft', isChecked);
+      } else if (item.sourceKind === 'recycle-bin') {
+        bump('path:recycle', isChecked);
+      } else if (item.sourceKind === 'folder') {
+        bump('path:folder', isChecked);
+      } else if (item.sourceKind === 'fidentify') {
+        bump('path:fidentify', isChecked);
+      }
+
+      if (isPathMode && item.originalPath) {
+        const segs = extractFolderSegments(item.originalPath);
+        let prefix = '';
+        for (let i = 0; i < segs.length; i++) {
+          prefix = i === 0 ? segs[0] : `${prefix}/${segs[i]}`;
+          bump(`path:dir:${item.partitionId}:${prefix}`, isChecked);
+        }
+      }
     }
-    return byFamily;
-  }, [allItems]);
+
+    return {
+      byFamily,
+      countsByKey,
+      unallocatedCount: countsByKey.get('path:unalloc')?.total ?? 0,
+      mftCount: countsByKey.get('path:ntfs-mft')?.total ?? 0,
+      recycleCount: countsByKey.get('path:recycle')?.total ?? 0,
+      folderScanCount: countsByKey.get('path:folder')?.total ?? 0,
+    };
+  }, [allItems, checkedIds, treeMode]);
+
+  const typeStats = sidebarMetrics.byFamily;
+  const unallocatedCount = sidebarMetrics.unallocatedCount;
+  const mftCount = sidebarMetrics.mftCount;
+  const recycleCount = sidebarMetrics.recycleCount;
+  const folderScanCount = sidebarMetrics.folderScanCount;
 
   const folderTreesByPartition = useMemo(() => {
     const map = new Map<string, FolderTreeNode[]>();
+    if (treeMode !== 'path') return map;
     for (const part of analysis.partitions) {
       map.set(part.id, buildFolderTreeForPartition(allItems, part.id));
     }
     return map;
-  }, [analysis.partitions, allItems]);
-
-  const unallocatedCount = useMemo(
-    () =>
-      allItems.filter(
-        (i) =>
-          (i.sourceKind === 'carved' || i.sourceKind === 'ntfs-mft') &&
-          i.partitionId === 'unallocated',
-      ).length,
-    [allItems],
-  );
-  const mftCount = useMemo(
-    () => allItems.filter((i) => i.sourceKind === 'ntfs-mft').length,
-    [allItems],
-  );
-  const recycleCount = useMemo(
-    () => allItems.filter((i) => i.sourceKind === 'recycle-bin').length,
-    [allItems],
-  );
-  const folderScanCount = useMemo(
-    () => allItems.filter((i) => i.sourceKind === 'folder').length,
-    [allItems],
-  );
+  }, [treeMode, analysis.partitions, allItems]);
 
   const getCheckState = (node: SelectedTreeNode) => {
-    const matching = allItems.filter((i) => itemMatchesNode(i, node));
-    if (matching.length === 0) return { checked: false, indeterminate: false, count: 0 };
-    const checkedCount = matching.filter((i) => checkedIds.has(i.id)).length;
+    const entry = sidebarMetrics.countsByKey.get(treeNodeKey(node));
+    if (!entry || entry.total === 0) {
+      return { checked: false, indeterminate: false, count: 0 };
+    }
     return {
-      checked: checkedCount === matching.length,
-      indeterminate: checkedCount > 0 && checkedCount < matching.length,
-      count: matching.length,
+      checked: entry.checked === entry.total,
+      indeterminate: entry.checked > 0 && entry.checked < entry.total,
+      count: entry.total,
     };
   };
 
@@ -709,4 +744,4 @@ export const ExplorerSidebar: React.FC<ExplorerSidebarProps> = ({
       </div>
     </aside>
   );
-};
+});

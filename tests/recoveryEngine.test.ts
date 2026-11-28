@@ -35,6 +35,7 @@ import {
   rebuildMp4WithMoov,
 } from '../src/engine/mp4Repair';
 import { stitchFragmentedVideosInBuffer } from '../src/engine/videoCarver';
+import { sortWindowsDrivesLikeThisPc, WindowsDriveInfo } from '../src/engine/desktopBridge';
 
 test('sample disk analyzes MBR + lost NTFS partition + FAT32 LFN + nested NTFS path', () => {
   const sample = buildSampleDiskImage();
@@ -2900,19 +2901,19 @@ test('audit regression fixes #1-#4: intact MP4 preservation, lost-partition warn
     assert.equal(stitchedIntactCjs.length, 0);
     assert.equal(cjsIntact[0].discoveryCrc32, intactOrigCrc);
 
-    // #1: scanLostPartitionsFromFd warns on both MiB stride sampling (> 2048 MiB) and maxScanBytes truncation
+    // #1: scanLostPartitionsFromFd warns on both MiB stride sampling (> 16384 MiB) and maxScanBytes truncation
     const smallImg = path.join(tmpDir, 'small_sparse.img');
     fs.writeFileSync(smallImg, Buffer.alloc(4096));
     const fd = fs.openSync(smallImg, 'r');
     try {
-      const virtual8G = 8192 * 1024 * 1024; // 8 GiB
-      const lostRes = scanLostPartitionsFromFd(fd, virtual8G, 512, 6144 * 1024 * 1024); // cap @ 6 GiB (< 8 GiB) & stride = 3 MiB
+      const virtual40G = 40960 * 1024 * 1024; // 40 GiB
+      const lostRes = scanLostPartitionsFromFd(fd, virtual40G, 512, 24576 * 1024 * 1024); // cap @ 24 GiB (< 40 GiB) & stride = 2 MiB
       assert.ok(
         lostRes.warnings.some((w: string) => /sampled every \d+ MiB above 32 MiB/i.test(w)),
         `Expected stride sampling warning, got: ${JSON.stringify(lostRes.warnings)}`,
       );
       assert.ok(
-        lostRes.warnings.some((w: string) => /stopped at 6 GiB/i.test(w)),
+        lostRes.warnings.some((w: string) => /stopped at 24 GiB/i.test(w)),
         `Expected GiB cap warning, got: ${JSON.stringify(lostRes.warnings)}`,
       );
     } finally {
@@ -2983,3 +2984,672 @@ test('audit regression fixes #1-#4: intact MP4 preservation, lost-partition warn
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('audit 437e44c & live Windows fixes: overlap isolation (#1), Backup GPT (#2), VSS cap (#3), unreadable dirs, deferred hunt hydration, and sizeEstimated repair', async () => {
+  const req = createRequire(import.meta.url);
+  const {
+    scanNtfsMftContiguous,
+    scanNtfsMftContiguousAsync,
+    scanLostPartitionsFromFdAsync,
+    startDriveScanHandlerImpl,
+    scanVssSnapshotsForPrefix,
+    walkFolderEntries,
+    scanRecycleDirAsync,
+    huntDeletedInBackingDrive,
+    hydrateEntryHeaderSamplesSync,
+    recoverFilesImpl,
+  } = req('../electron/main.cjs');
+
+  const writeNtfsBoot = (
+    buf: Buffer,
+    volStart: number,
+    {
+      bps = 512,
+      spc = 1,
+      mftStartCluster = 2,
+      totalSectors = 128,
+    }: { bps?: number; spc?: number; mftStartCluster?: number; totalSectors?: number } = {},
+  ) => {
+    buf.write('NTFS    ', volStart + 3, 'ascii');
+    buf.writeUInt16LE(bps, volStart + 11);
+    buf[volStart + 13] = spc;
+    buf.writeBigUInt64LE(BigInt(totalSectors), volStart + 40);
+    buf.writeBigUInt64LE(BigInt(mftStartCluster), volStart + 48);
+    buf.writeInt8(-10, volStart + 64); // 1024-byte MFT record
+    buf[volStart + 510] = 0x55;
+    buf[volStart + 511] = 0xaa;
+  };
+
+  const buildMftRec = ({
+    recNum,
+    inUse = true,
+    isDir = false,
+    parentRec = 5,
+    filename,
+    fileSize = 0,
+    residentData,
+    nonResidentRun,
+  }: {
+    recNum: number;
+    inUse?: boolean;
+    isDir?: boolean;
+    parentRec?: number;
+    filename: string;
+    fileSize?: number;
+    residentData?: Buffer;
+    nonResidentRun?: { lcn: number; clusterCount: number; totalBytes?: number };
+  }) => {
+    const rec = Buffer.alloc(1024, 0);
+    rec.write('FILE', 0, 'ascii');
+    rec.writeUInt16LE(48, 4); // usaOffset
+    rec.writeUInt16LE(3, 6); // usaCount
+    rec.writeUInt16LE(1, 16); // seq
+    rec.writeUInt16LE(56, 20); // firstAttrOffset
+    rec.writeUInt16LE((inUse ? 1 : 0) | (isDir ? 2 : 0), 22);
+    rec.writeUInt32LE(1024, 28); // allocSize
+    rec.writeUInt32LE(recNum, 44); // recordNumber
+    rec.writeUInt16LE(1, 48); // USA sequence number
+    rec.writeUInt16LE(1, 510);
+    rec.writeUInt16LE(1, 1022);
+
+    let ap = 56;
+    if (filename) {
+      const nameBuf = Buffer.from(filename, 'utf16le');
+      const valLen = 66 + nameBuf.length;
+      const attrLen = Math.ceil((24 + valLen) / 8) * 8;
+      rec.writeUInt32LE(0x30, ap);
+      rec.writeUInt32LE(attrLen, ap + 4);
+      rec[ap + 8] = 0; // resident
+      rec.writeUInt32LE(valLen, ap + 16);
+      rec.writeUInt16LE(24, ap + 20);
+      const fb = ap + 24;
+      rec.writeUInt32LE(parentRec, fb);
+      const effSize = residentData ? residentData.length : (nonResidentRun?.totalBytes ?? fileSize);
+      rec.writeBigUInt64LE(BigInt(effSize), fb + 48);
+      rec[fb + 64] = filename.length;
+      rec[fb + 65] = 1; // Win32
+      nameBuf.copy(rec, fb + 66);
+      ap += attrLen;
+    }
+
+    if (residentData) {
+      const attrLen = Math.ceil((24 + residentData.length) / 8) * 8;
+      rec.writeUInt32LE(0x80, ap);
+      rec.writeUInt32LE(attrLen, ap + 4);
+      rec[ap + 8] = 0;
+      rec.writeUInt32LE(residentData.length, ap + 16);
+      rec.writeUInt16LE(24, ap + 20);
+      residentData.copy(rec, ap + 24);
+      ap += attrLen;
+    } else if (nonResidentRun) {
+      const attrLen = 80;
+      rec.writeUInt32LE(0x80, ap);
+      rec.writeUInt32LE(attrLen, ap + 4);
+      rec[ap + 8] = 1; // non-resident
+      rec.writeUInt16LE(64, ap + 10);
+      rec.writeBigUInt64LE(0n, ap + 16); // lowestVcn
+      rec.writeBigUInt64LE(BigInt(Math.max(0, nonResidentRun.clusterCount - 1)), ap + 24); // highestVcn
+      rec.writeUInt16LE(64, ap + 32); // mapping pairs offset
+      const realSz = nonResidentRun.totalBytes ?? fileSize;
+      rec.writeBigUInt64LE(BigInt(Math.max(realSz, 512)), ap + 40);
+      rec.writeBigUInt64LE(BigInt(realSz), ap + 48);
+      rec.writeBigUInt64LE(BigInt(realSz), ap + 56);
+      rec[ap + 64] = 0x22; // 2-byte count + 2-byte LCN
+      rec.writeUInt16LE(nonResidentRun.clusterCount, ap + 65);
+      rec.writeInt16LE(nonResidentRun.lcn, ap + 67);
+      rec[ap + 69] = 0x00;
+      ap += attrLen;
+    }
+
+    rec.writeUInt32LE(0xffffffff, ap);
+    rec.writeUInt32LE(ap + 4, 24); // usedBytes
+    return rec;
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td_audit_437e44c_'));
+  try {
+    // 1) Overlapping NTFS partition inside outer NTFS: inner $Bitmap MUST NOT clobber outer bitmapByVol,
+    //    and inner record extents must resolve relative to inner.volStart/clusterBytes.
+    const overlapImg = Buffer.alloc(128 * 1024, 0);
+    const outerStart = 512;
+    const innerStart = 32768; // inside outer range (512..131072)
+    writeNtfsBoot(overlapImg, outerStart, { bps: 512, spc: 1, mftStartCluster: 2, totalSectors: 255 });
+    writeNtfsBoot(overlapImg, innerStart, { bps: 512, spc: 2, mftStartCluster: 2, totalSectors: 128 }); // 1024B clusters
+
+    const outerMftOff = outerStart + 2 * 512;
+    const outerBitmap = Buffer.alloc(64, 0);
+    outerBitmap[1] = 1 << 2; // cluster 10 marked IN USE in outer $Bitmap
+    buildMftRec({ recNum: 0, filename: '$MFT', nonResidentRun: { lcn: 2, clusterCount: 16, totalBytes: 16384 } }).copy(overlapImg, outerMftOff);
+    buildMftRec({ recNum: 5, isDir: true, filename: '.' }).copy(overlapImg, outerMftOff + 5 * 1024);
+    buildMftRec({ recNum: 6, filename: '$Bitmap', residentData: outerBitmap }).copy(overlapImg, outerMftOff + 6 * 1024);
+    buildMftRec({
+      recNum: 7,
+      inUse: false,
+      filename: 'outer_clobbered_check.jpg',
+      nonResidentRun: { lcn: 10, clusterCount: 2, totalBytes: 1024 },
+    }).copy(overlapImg, outerMftOff + 7 * 1024);
+    overlapImg.set([0xff, 0xd8, 0xff, 0xe0], outerStart + 10 * 512);
+
+    const innerMftOff = innerStart + 2 * 1024;
+    const innerBitmap = Buffer.alloc(64, 0); // cluster 10 FREE in inner $Bitmap!
+    buildMftRec({ recNum: 0, filename: '$MFT', nonResidentRun: { lcn: 2, clusterCount: 8, totalBytes: 8192 } }).copy(overlapImg, innerMftOff);
+    buildMftRec({ recNum: 5, isDir: true, filename: '.' }).copy(overlapImg, innerMftOff + 5 * 1024);
+    buildMftRec({ recNum: 6, filename: '$Bitmap', residentData: innerBitmap }).copy(overlapImg, innerMftOff + 6 * 1024);
+    buildMftRec({
+      recNum: 7,
+      inUse: false,
+      filename: 'inner_lost_doc.txt',
+      nonResidentRun: { lcn: 15, clusterCount: 1, totalBytes: 512 },
+    }).copy(overlapImg, innerMftOff + 7 * 1024);
+    overlapImg.write('INNER_PAYLOAD', innerStart + 15 * 1024, 'ascii');
+
+    const overlapPath = path.join(tmpDir, 'overlap_ntfs.img');
+    fs.writeFileSync(overlapPath, overlapImg);
+    const ovFd = fs.openSync(overlapPath, 'r');
+    try {
+      const parts = [
+        { fsType: 'ntfs', volStart: outerStart, volEnd: overlapImg.length, clusterBytes: 512, sectorSize: 512, mftRecSize: 1024 },
+        { fsType: 'ntfs', volStart: innerStart, volEnd: innerStart + 65536, clusterBytes: 1024, sectorSize: 512, mftRecSize: 1024, isLostPartition: true, overlapsListedVolume: true },
+      ];
+      const syncRes = scanNtfsMftContiguous(ovFd, overlapPath, parts, overlapImg.length, false, 1000);
+      const asyncRes = await scanNtfsMftContiguousAsync(ovFd, overlapPath, parts, overlapImg.length, false, 1000);
+
+      for (const res of [syncRes, asyncRes]) {
+        const bmOuter = res.bitmapByVol.get(outerStart);
+        assert.ok(bmOuter && (bmOuter[1] & (1 << 2)) !== 0, 'Outer $Bitmap bit 10 must stay preserved');
+        const outerFile = res.entries.find((e: { filename: string }) => e.filename === 'outer_clobbered_check.jpg');
+        const innerFile = res.entries.find((e: { filename: string }) => e.filename === 'inner_lost_doc.txt');
+        assert.ok(outerFile, 'Expected outer deleted file');
+        assert.equal(outerFile.mftOverwritten, true, 'Outer deleted file at cluster 10 must remain flagged overwritten');
+        assert.ok(innerFile, 'Expected inner deleted file');
+        assert.equal(innerFile.offset, innerStart + 15 * 1024, 'Inner deleted file must resolve against inner volStart & 1024B clusters');
+        assert.equal(innerFile.partitionName, 'Overlapping Lost Partition (NTFS)');
+      }
+    } finally {
+      fs.closeSync(ovFd);
+    }
+
+    // 2) Overlapping stale lost NTFS inside active FAT32 + Deep-only lost partition discovery in startDriveScanHandlerImpl
+    const fatOverlapImg = Buffer.alloc(512 * 1024, 0);
+    // MBR at sector 0: active FAT32 partition starting LBA 64 (32768) for 896 sectors
+    fatOverlapImg[0x1be + 4] = 0x0c;
+    fatOverlapImg.writeUInt32LE(64, 0x1be + 8);
+    fatOverlapImg.writeUInt32LE(896, 0x1be + 12);
+    fatOverlapImg[510] = 0x55;
+    fatOverlapImg[511] = 0xaa;
+
+    const fatStart = 64 * 512; // 32 KiB
+    fatOverlapImg.writeUInt16LE(512, fatStart + 11);
+    fatOverlapImg[fatStart + 13] = 1; // 512B clusters
+    fatOverlapImg.writeUInt16LE(32, fatStart + 14); // reserved sectors = 32 -> FAT @ fatStart + 16384
+    fatOverlapImg[fatStart + 16] = 1; // numFats = 1
+    fatOverlapImg.writeUInt32LE(896, fatStart + 32); // total32
+    fatOverlapImg.writeUInt32LE(16, fatStart + 36); // fatSize32 sectors -> dataStart = fatStart + (32 + 16)*512 = 57344
+    fatOverlapImg.writeUInt32LE(2, fatStart + 44); // rootCluster = 2
+    fatOverlapImg.write('FAT32   ', fatStart + 82, 'ascii');
+    fatOverlapImg[fatStart + 510] = 0x55;
+    fatOverlapImg[fatStart + 511] = 0xaa;
+    const fatTableOff = fatStart + 32 * 512;
+    fatOverlapImg.writeUInt32LE(0x0ffffff8, fatTableOff + 0);
+    fatOverlapImg.writeUInt32LE(0x0fffffff, fatTableOff + 4);
+    fatOverlapImg.writeUInt32LE(0x0fffffff, fatTableOff + 8); // root cluster allocated
+    // Cluster 128 on FAT32 data heap (offset 57344 + 126*512 = 121856) is FREE in FAT32,
+    // and holds a deleted JPEG signature
+    const jpgOff = fatStart + (32 + 16) * 512 + (128 - 2) * 512;
+    fatOverlapImg.set(
+      [
+        0xff, 0xd8,
+        0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00, 0x48, 0x00, 0x48, 0x00, 0x00,
+        0xff, 0xda, 0x00, 0x06, 0x01, 0x00, 0x00, 0x00,
+        ...new Array(36).fill(0x22),
+        0xff, 0xd9,
+      ],
+      jpgOff,
+    );
+
+    // Place a stale lost NTFS partition @ LBA 128 (65536, overlaps active FAT32!) whose $Bitmap marks everything IN USE
+    const staleNtfsStart = 128 * 512; // 65536 (64 KiB boundary -> probed!)
+    writeNtfsBoot(fatOverlapImg, staleNtfsStart, { bps: 512, spc: 1, mftStartCluster: 2, totalSectors: 256 });
+    const staleMftOff = staleNtfsStart + 2 * 512;
+    const staleBmAllUsed = Buffer.alloc(64, 0xff);
+    buildMftRec({ recNum: 0, filename: '$MFT', nonResidentRun: { lcn: 2, clusterCount: 8, totalBytes: 8192 } }).copy(fatOverlapImg, staleMftOff);
+    buildMftRec({ recNum: 5, isDir: true, filename: '.' }).copy(fatOverlapImg, staleMftOff + 5 * 1024);
+    buildMftRec({ recNum: 6, filename: '$Bitmap', residentData: staleBmAllUsed }).copy(fatOverlapImg, staleMftOff + 6 * 1024);
+
+    const fatOverlapPath = path.join(tmpDir, 'fat_overlap_stale_ntfs.img');
+    fs.writeFileSync(fatOverlapPath, fatOverlapImg);
+    const deepScanRes = await startDriveScanHandlerImpl(null, {
+      scanId: 'test-overlap-deep',
+      devicePath: fatOverlapPath,
+      totalBytes: fatOverlapImg.length,
+      blockSize: 512,
+      scanMode: 'full',
+      startPhase: 'deep',
+      unallocatedOnly: true,
+    });
+    assert.ok(
+      deepScanRes.warnings.some((w: string) => /overlaps an active partition; keeping its allocation map isolated/i.test(w)),
+      `Expected overlapping lost partition isolation warning even on deep-only scan, got: ${JSON.stringify(deepScanRes.warnings)}`,
+    );
+    assert.ok(
+      deepScanRes.entries.some((e: { offset: number; extensionHint?: string }) => e.offset === jpgOff && e.extensionHint === 'jpg'),
+      'Expected deep unallocated scan to carve JPEG inside free FAT32 cluster even with overlapping stale all-used NTFS $Bitmap',
+    );
+
+    // 3) Backup GPT discovery recovers partitions when MBR + primary GPT are wiped (#2)
+    const gptImg = Buffer.alloc(256 * 1024, 0);
+    const lostVolOff = 128 * 1024; // unprobed if at odd LBA, referenced via Backup GPT
+    writeNtfsBoot(gptImg, lostVolOff, { bps: 512, spc: 1, mftStartCluster: 2, totalSectors: 100 });
+    const hdrOff = gptImg.length - 512;
+    const tblOff = gptImg.length - 512 - 128 * 128; // 128 entries * 128 bytes
+    gptImg.write('EFI PART', hdrOff, 'ascii');
+    gptImg.writeBigUInt64LE(BigInt(tblOff / 512), hdrOff + 72);
+    gptImg.writeUInt32LE(128, hdrOff + 80);
+    gptImg.writeUInt32LE(128, hdrOff + 84);
+    gptImg.writeUInt32LE(0xdeadbeef, tblOff); // non-zero type GUID
+    gptImg.writeBigUInt64LE(BigInt(lostVolOff / 512), tblOff + 32);
+    gptImg.writeBigUInt64LE(BigInt(lostVolOff / 512 + 99), tblOff + 40);
+    const gptPath = path.join(tmpDir, 'backup_gpt_only.img');
+    fs.writeFileSync(gptPath, gptImg);
+    const gFd = fs.openSync(gptPath, 'r');
+    try {
+      const foundViaBackup = await scanLostPartitionsFromFdAsync(gFd, gptImg.length, 512);
+      assert.ok(
+        foundViaBackup.some((p: { startOffset: number; fsType?: string }) => p.startOffset === lostVolOff && p.fsType === 'NTFS'),
+        'Expected Backup GPT probe to recover NTFS partition even when MBR and LBA 1 are wiped',
+      );
+    } finally {
+      fs.closeSync(gFd);
+    }
+
+    // 4) scanVssSnapshotsForPrefix: never skipped when outList >= maxFiles & groups newest N per volume (#3)
+    const saturatedOut: Array<Record<string, unknown>> = Array.from({ length: 5000 }, (_, i) => ({
+      id: `live-${i}`,
+      filename: `live_${i}.txt`,
+      size: 10,
+    }));
+    const vssMultiWarnings: string[] = [];
+    const visitedSnapObjs: string[] = [];
+    await scanVssSnapshotsForPrefix('$Recycle.Bin', new Set<string>(), saturatedOut, 5000, {
+      platform: 'win32',
+      isRecycleBin: true,
+      maxSnapshotsPerVolume: 3,
+      volLetterByGuid: new Map([
+        ['\\\\?\\volume{v1}', 'C:'],
+        ['\\\\?\\volume{v2}', 'D:'],
+      ]),
+      warnings: vssMultiWarnings,
+      runPowerShellJsonFn: async () => [
+        { DeviceObject: '\\\\?\\GLOBALROOT\\C1', VolumeName: '\\\\?\\Volume{v1}\\', InstallDate: '20261101' },
+        { DeviceObject: '\\\\?\\GLOBALROOT\\C2', VolumeName: '\\\\?\\Volume{v1}\\', InstallDate: '20261102' },
+        { DeviceObject: '\\\\?\\GLOBALROOT\\C3', VolumeName: '\\\\?\\Volume{v1}\\', InstallDate: '20261103' },
+        { DeviceObject: '\\\\?\\GLOBALROOT\\C4', VolumeName: '\\\\?\\Volume{v1}\\', InstallDate: '20261104' },
+        { DeviceObject: '\\\\?\\GLOBALROOT\\D1', VolumeName: '\\\\?\\Volume{v2}\\', InstallDate: '20261101' },
+        { DeviceObject: '\\\\?\\GLOBALROOT\\D2', VolumeName: '\\\\?\\Volume{v2}\\', InstallDate: '20261102' },
+        { DeviceObject: '\\\\?\\GLOBALROOT\\D3', VolumeName: '\\\\?\\Volume{v2}\\', InstallDate: '20261103' },
+        { DeviceObject: '\\\\?\\GLOBALROOT\\D4', VolumeName: '\\\\?\\Volume{v2}\\', InstallDate: '20261104' },
+      ],
+      scanRecycleDirFn: async (dir: string, temp: Array<Record<string, unknown>>) => {
+        visitedSnapObjs.push(dir);
+        temp.push({ filename: `del_${visitedSnapObjs.length}.txt`, relPath: `del_${visitedSnapObjs.length}.txt`, devicePath: path.join(dir, 'del.txt'), size: 42 });
+      },
+    });
+    assert.equal(saturatedOut.length, 5006, 'Expected VSS entries added despite 5,000 existing live items');
+    assert.equal(visitedSnapObjs.length, 6, 'Expected newest 3 per volume across C: and D:');
+    assert.ok(vssMultiWarnings.some((w) => /on C: inspected the newest 3 of 4/i.test(w)));
+    assert.ok(vssMultiWarnings.some((w) => /on D: inspected the newest 3 of 4/i.test(w)));
+
+    // 5) walkFolderEntries & scanRecycleDirAsync track unreadable directories via stats.skippedDirs
+    const walkRoot = path.join(tmpDir, 'walk_perm');
+    const lockedSub = path.join(walkRoot, 'LockedSub');
+    fs.mkdirSync(lockedSub, { recursive: true });
+    fs.writeFileSync(path.join(walkRoot, 'ok.txt'), 'ok');
+    const recRoot = path.join(tmpDir, 'rec_perm');
+    const lockedSid = path.join(recRoot, 'S-1-5-21-locked');
+    fs.mkdirSync(lockedSid, { recursive: true });
+
+    const origReaddirSync = fs.readdirSync;
+    const origReaddirAsync = fs.promises.readdir;
+    (fs as unknown as { readdirSync: typeof fs.readdirSync }).readdirSync = ((p: fs.PathLike, ...rest: unknown[]) => {
+      if (String(p) === lockedSub) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return (origReaddirSync as (...a: unknown[]) => unknown)(p, ...rest);
+    }) as typeof fs.readdirSync;
+    (fs.promises as unknown as { readdir: typeof fs.promises.readdir }).readdir = (async (p: fs.PathLike, ...rest: unknown[]) => {
+      if (String(p) === lockedSid) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return await (origReaddirAsync as (...a: unknown[]) => Promise<unknown>)(p, ...rest);
+    }) as typeof fs.promises.readdir;
+
+    try {
+      const wfOut: Array<Record<string, unknown>> = [];
+      const wfStats = { truncated: false, skippedDirs: 0, skippedFiles: 0 };
+      walkFolderEntries(walkRoot, wfOut, 100, null, '', wfStats);
+      assert.equal(wfOut.length, 1);
+      assert.equal(wfStats.skippedDirs, 1);
+
+      const recOut: Array<Record<string, unknown>> = [];
+      const recStats = { truncated: false, skippedDirs: 0, skippedFiles: 0 };
+      await scanRecycleDirAsync(recRoot, recOut, 100, null, recStats);
+      assert.equal(recStats.skippedDirs, 1);
+    } finally {
+      (fs as unknown as { readdirSync: typeof fs.readdirSync }).readdirSync = origReaddirSync;
+      (fs.promises as unknown as { readdir: typeof fs.promises.readdir }).readdir = origReaddirAsync;
+    }
+
+    // 6) Deferred header hydration in scanNtfsMftContiguous & huntDeletedInBackingDrive (NFC path filter + full cap)
+    const huntImg = Buffer.alloc(128 * 1024, 0);
+    writeNtfsBoot(huntImg, 0, { bps: 512, spc: 1, mftStartCluster: 2, totalSectors: 256 });
+    const hMftOff = 2 * 512;
+    buildMftRec({ recNum: 0, filename: '$MFT', nonResidentRun: { lcn: 2, clusterCount: 32, totalBytes: 16384 } }).copy(huntImg, hMftOff);
+    buildMftRec({ recNum: 5, isDir: true, filename: '.' }).copy(huntImg, hMftOff + 5 * 1024);
+    buildMftRec({ recNum: 6, filename: '$Bitmap', residentData: Buffer.alloc(64, 0) }).copy(huntImg, hMftOff + 6 * 1024);
+    buildMftRec({ recNum: 7, isDir: true, parentRec: 5, filename: 'Arquivos Recebidos' }).copy(huntImg, hMftOff + 7 * 1024);
+    buildMftRec({
+      recNum: 8,
+      inUse: false,
+      parentRec: 7,
+      filename: 'foto_nfc.jpg',
+      nonResidentRun: { lcn: 40, clusterCount: 2, totalBytes: 1024 },
+    }).copy(huntImg, hMftOff + 8 * 1024);
+    buildMftRec({
+      recNum: 9,
+      inUse: false,
+      parentRec: 5,
+      filename: 'ignored_root.jpg',
+      nonResidentRun: { lcn: 44, clusterCount: 1, totalBytes: 512 },
+    }).copy(huntImg, hMftOff + 9 * 1024);
+    huntImg.set([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46], 40 * 512);
+
+    const huntPath = path.join(tmpDir, 'hunt_folder.img');
+    fs.writeFileSync(huntPath, huntImg);
+    const hFd = fs.openSync(huntPath, 'r');
+    try {
+      const defRes = scanNtfsMftContiguous(
+        hFd,
+        huntPath,
+        [{ fsType: 'ntfs', volStart: 0, volEnd: huntImg.length, clusterBytes: 512, sectorSize: 512, mftRecSize: 1024 }],
+        huntImg.length,
+        false,
+        1000,
+        { skipHeaderSample: true },
+      );
+      const deferredEntry = defRes.entries.find((e: { filename: string }) => e.filename === 'foto_nfc.jpg');
+      assert.ok(deferredEntry);
+      assert.equal(deferredEntry.headerSample.length, 0);
+      assert.equal(deferredEntry.needsHeaderSample, true);
+      hydrateEntryHeaderSamplesSync(hFd, [deferredEntry], huntImg.length, 512);
+      assert.equal(deferredEntry.headerSample[0], 0xff);
+      assert.equal(deferredEntry.headerSample[1], 0xd8);
+      assert.ok(deferredEntry.discoveryCrc32 > 0);
+    } finally {
+      fs.closeSync(hFd);
+    }
+
+    const huntRes = await huntDeletedInBackingDrive(
+      { volumeDevicePath: huntPath, relPrefix: 'Arquivos Recebidos', partSize: huntImg.length },
+      false,
+      1000,
+      { scanMode: 'full' },
+    );
+    assert.equal(huntRes.entries.length, 1);
+    assert.equal(huntRes.entries[0].filename, 'foto_nfc.jpg');
+    assert.equal(huntRes.entries[0].headerSample[0], 0xff);
+    assert.ok(huntRes.entries[0].discoveryCrc32 > 0);
+
+    // 7) Preserving sizeEstimated across in-app repair keeps likelihood & export audit honest
+    const estAssessment = computeRecoveryLikelihood({
+      status: 'OK',
+      size: 1024,
+      calculatedSize: 1024,
+      partitionId: 'unallocated',
+      metadata: {},
+      extension: 'jpg',
+      data: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      repaired: true,
+      sizeEstimated: true,
+    });
+    assert.equal(estAssessment.tier, 'medium');
+    assert.ok(estAssessment.chance <= 74);
+    assert.ok(/estimated/i.test(estAssessment.reason));
+
+    const repOutDir = path.join(tmpDir, 'repaired_est_export');
+    fs.mkdirSync(repOutDir, { recursive: true });
+    const estExportRes = await recoverFilesImpl({
+      targetRoot: repOutDir,
+      items: [
+        {
+          filename: 'repaired_carved.jpg',
+          folder: 'Images',
+          sourceKind: 'memory',
+          offset: 0,
+          size: 4,
+          discoveryCrc32: computeCrc32(new Uint8Array([0xff, 0xd8, 0xff, 0xd9])),
+          sizeEstimated: true,
+          memoryBytes: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+          extension: 'jpg',
+          repairIfTruncated: false,
+        },
+      ],
+    });
+    const repAuditText = fs.readFileSync(estExportRes.reportPath, 'utf8');
+    assert.match(repAuditText, /OK_ESTIMATED_SIZE/);
+    assert.match(repAuditText, /ESTIMATED_CARVE_SIZE/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sortWindowsDrivesLikeThisPc & sortWindowsDrivesCjs match Windows This PC drive letter order', () => {
+  const requireCjs = createRequire(import.meta.url);
+  const { sortWindowsDrivesCjs } = requireCjs('../electron/main.cjs');
+
+  const raw: WindowsDriveInfo[] = [
+    {
+      number: 0,
+      devicePath: '\\\\.\\PhysicalDrive0',
+      name: 'Secondary NVMe',
+      sizeBytes: 2_000_000_000_000,
+      busType: 'NVMe',
+      partitionStyle: 'GPT',
+      status: 'Online',
+      letters: ['G:', 'D:'],
+    },
+    {
+      number: 1,
+      devicePath: '\\\\.\\PhysicalDrive1',
+      name: 'Unformatted Scratch',
+      sizeBytes: 500_000_000_000,
+      busType: 'SATA',
+      partitionStyle: 'RAW',
+      status: 'Online',
+      letters: [],
+    },
+    {
+      number: 2,
+      devicePath: '\\\\.\\PhysicalDrive2',
+      name: 'OS Boot SSD',
+      sizeBytes: 1_000_000_000_000,
+      busType: 'NVMe',
+      partitionStyle: 'GPT',
+      status: 'Online',
+      letters: ['C:'],
+    },
+    {
+      number: 3,
+      devicePath: '\\\\.\\PhysicalDrive3',
+      name: 'Archive HDD',
+      sizeBytes: 4_000_000_000_000,
+      busType: 'SATA',
+      partitionStyle: 'GPT',
+      status: 'Online',
+      letters: ['E:'],
+    },
+    {
+      number: 4,
+      devicePath: '\\\\.\\PhysicalDrive4',
+      name: 'Unmounted NVMe',
+      sizeBytes: 250_000_000_000,
+      busType: 'NVMe',
+      partitionStyle: 'GPT',
+      status: 'Online',
+      letters: [],
+    },
+  ];
+
+  const sortedUi = sortWindowsDrivesLikeThisPc(raw);
+  const sortedCjs = sortWindowsDrivesCjs(raw);
+
+  assert.deepEqual(
+    sortedUi.map((d) => d.number),
+    [2, 0, 3, 1, 4],
+  );
+  assert.deepEqual(sortedUi[1].letters, ['D:', 'G:']);
+  assert.deepEqual(
+    sortedCjs.map((d: WindowsDriveInfo) => d.number),
+    [2, 0, 3, 1, 4],
+  );
+  assert.deepEqual(sortedCjs[1].letters, ['D:', 'G:']);
+});
+
+test('Quick Scan defers non-recycle header reads, readDiskRunsBytesFromFdSync reads fragmented extents, and Deep Scan carves MP4 ftyp + TAR ustar with FIRST_BYTE_MAGIC pre-filter', async () => {
+  const requireCjs = createRequire(import.meta.url);
+  const { startDriveScanHandlerImpl, readDiskRunsBytesFromFdSync } = requireCjs('../electron/main.cjs');
+
+  const sample = buildSampleDiskImage();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td_perf_scan_'));
+  try {
+    // Build disk with FAT32 + NTFS sample (plus real $MFT Record #0 & non-resident deleted file), MP4 (ftyp), and TAR (ustar)
+    const imgBuf = Buffer.alloc(Math.max(sample.bytes.length, 6 * 1024 * 1024), 0);
+    Buffer.from(sample.bytes).copy(imgBuf, 0);
+
+    // Sample NTFS partition starts at LBA 1088 with clusterSize = 4096 and $MFT at LCN 4 (LBA 1120)
+    const ntfsOff = 1088 * 512;
+    const mftBase = ntfsOff + 4 * 4096;
+    const writeNtfsRec = (recNum: number, inUse: boolean, name: string, nonRes?: { lcn: number; len: number }) => {
+      const rec = Buffer.alloc(1024, 0);
+      rec.write('FILE', 0, 'ascii');
+      rec.writeUInt16LE(48, 4);
+      rec.writeUInt16LE(3, 6);
+      rec.writeUInt16LE(56, 20);
+      rec.writeUInt16LE(inUse ? 1 : 0, 22);
+      rec.writeUInt32LE(1024, 28);
+      rec.writeUInt32LE(recNum, 44);
+      rec.writeUInt16LE(1, 48);
+      rec.writeUInt16LE(1, 510);
+      rec.writeUInt16LE(1, 1022);
+      let p = 56;
+      const fnLen = 66 + name.length * 2;
+      const fnAttrLen = Math.ceil((24 + fnLen) / 8) * 8;
+      rec.writeUInt32LE(0x30, p);
+      rec.writeUInt32LE(fnAttrLen, p + 4);
+      rec.writeUInt32LE(fnLen, p + 16);
+      rec.writeUInt16LE(24, p + 20);
+      rec.writeUInt32LE(5, p + 24);
+      rec[p + 24 + 64] = name.length;
+      rec[p + 24 + 65] = 3;
+      rec.write(name, p + 24 + 66, 'utf16le');
+      p += fnAttrLen;
+      if (nonRes) {
+        rec.writeUInt32LE(0x80, p);
+        rec.writeUInt32LE(72, p + 4);
+        rec[p + 8] = 1;
+        rec.writeUInt16LE(64, p + 32);
+        rec.writeBigUInt64LE(BigInt(nonRes.len), p + 48);
+        rec[p + 64] = 0x11;
+        rec[p + 65] = Math.max(1, Math.ceil(nonRes.len / 4096));
+        rec[p + 66] = nonRes.lcn;
+        rec[p + 67] = 0;
+        p += 72;
+      }
+      rec.writeUInt32LE(0xffffffff, p);
+      rec.writeUInt32LE(p + 4, 24);
+      rec.copy(imgBuf, mftBase + recNum * 1024);
+    };
+    writeNtfsRec(0, true, '$MFT', { lcn: 4, len: 16384 });
+    writeNtfsRec(10, false, 'Deleted_Contract_NonRes.pdf', { lcn: 20, len: 2048 });
+    imgBuf.write('%PDF-1.7\n%deferred-check', ntfsOff + 20 * 4096, 'ascii');
+
+    // MP4 ftyp + moov near 4.5 MiB
+    const mp4Off = 4 * 1024 * 1024 + 4096;
+    const ftyp = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+      0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00,
+      0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d,
+    ]);
+    const moov = Buffer.from([
+      0x00, 0x00, 0x00, 0x10, 0x6d, 0x6f, 0x6f, 0x76,
+      0x00, 0x00, 0x00, 0x08, 0x6d, 0x76, 0x68, 0x64,
+    ]);
+    ftyp.copy(imgBuf, mp4Off);
+    moov.copy(imgBuf, mp4Off + ftyp.length);
+
+    // TAR ustar archive near 5 MiB (1024 B header + trailer)
+    const tarOff = 5 * 1024 * 1024;
+    imgBuf.write('archive_entry.txt', tarOff, 'ascii');
+    imgBuf.write('0000644\0', tarOff + 100, 'ascii');
+    imgBuf.write('00000000000\0', tarOff + 124, 'ascii'); // size 0
+    imgBuf.write('ustar\0', tarOff + 257, 'ascii');
+    imgBuf.write('00', tarOff + 263, 'ascii');
+
+    const imgPath = path.join(tmpDir, 'perf_sample.img');
+    fs.writeFileSync(imgPath, imgBuf);
+
+    // Quick scan defers per-file 64 KiB header reads while keeping offset/runs/size intact
+    const quickRes = await startDriveScanHandlerImpl(null, {
+      scanId: 'test-quick-deferred',
+      devicePath: imgPath,
+      totalBytes: imgBuf.length,
+      blockSize: 512,
+      scanMode: 'quick',
+      includeExisting: true,
+    });
+    const mftContract = quickRes.entries.find((e: { filename: string }) => e.filename === 'Deleted_Contract_NonRes.pdf');
+    const fatBeach = quickRes.entries.find((e: { filename: string }) => e.filename === 'Vacation_Beach_Deleted.jpg');
+    assert.ok(mftContract, 'Expected deleted NTFS non-resident file in Quick Scan');
+    assert.equal(mftContract.needsHeaderSample, true);
+    assert.equal(mftContract.headerSample.length, 0);
+    assert.ok(fatBeach, 'Expected deleted FAT32 file in Quick Scan');
+    assert.equal(fatBeach.needsHeaderSample, true);
+    assert.equal(fatBeach.headerSample.length, 0);
+
+    // On-demand runs reader stitches sparse + physical extents cleanly for ExplorerInspector previews
+    const fd = fs.openSync(imgPath, 'r');
+    try {
+      const stitched = readDiskRunsBytesFromFdSync(
+        fd,
+        [
+          { offset: mp4Off, length: ftyp.length },
+          { offset: -1, length: 8 },
+          { offset: mp4Off + ftyp.length, length: moov.length },
+        ],
+        64,
+        512,
+      );
+      assert.equal(stitched.length, ftyp.length + 8 + moov.length);
+      assert.equal(stitched.toString('ascii', 4, 8), 'ftyp');
+      assert.equal(stitched.readUInt32BE(ftyp.length), 0);
+      assert.equal(stitched.toString('ascii', ftyp.length + 12, ftyp.length + 16), 'moov');
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    // Full Deep Scan with FIRST_BYTE_MAGIC pre-filter still carves offset-4 ftyp and offset-257 ustar TAR
+    const deepRes = await startDriveScanHandlerImpl(null, {
+      scanId: 'test-deep-magic',
+      devicePath: imgPath,
+      totalBytes: imgBuf.length,
+      blockSize: 512,
+      scanMode: 'full',
+      startPhase: 'deep',
+    });
+    const carvedMp4 = deepRes.entries.find((e: { offset: number; extensionHint?: string }) => e.offset === mp4Off);
+    const carvedTar = deepRes.entries.find((e: { offset: number; extensionHint?: string }) => e.offset === tarOff);
+    assert.ok(carvedMp4 && carvedMp4.extensionHint === 'mp4', 'Expected offset-4 ftyp MP4 to be carved');
+    assert.ok(carvedMp4.headerSample.length > 0 && carvedMp4.discoveryCrc32 > 0);
+    assert.ok(carvedTar && carvedTar.extensionHint === 'tar', 'Expected offset-257 ustar TAR to be carved');
+    assert.ok(carvedTar.headerSample.length > 0 && carvedTar.discoveryCrc32 > 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+

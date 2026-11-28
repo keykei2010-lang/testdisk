@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { DiskAnalysisResult, PartitionEntry } from '../engine/partitions';
 import { formatBytes } from '../engine/crc32';
-import { getDesktopBridge, WindowsDriveInfo } from '../engine/desktopBridge';
+import { getDesktopBridge, sortWindowsDrivesLikeThisPc, WindowsDriveInfo } from '../engine/desktopBridge';
 import { EngineCapabilities } from '../engine/explorerTypes';
 import { RecoverySelfTestResult, runRecoverySelfTest } from '../engine/recoveryHealth';
 
@@ -65,7 +65,7 @@ export const DriveHubModal: React.FC<DriveHubModalProps> = ({
     desktop
       .listWindowsDrives()
       .then((list) => {
-        if (active) setWinDrives(list);
+        if (active) setWinDrives(sortWindowsDrivesLikeThisPc(list));
       })
       .catch(() => {});
     return () => {
@@ -78,7 +78,7 @@ export const DriveHubModal: React.FC<DriveHubModalProps> = ({
     setLoadingDrives(true);
     try {
       const list = await desktop.listWindowsDrives();
-      setWinDrives(list);
+      setWinDrives(sortWindowsDrivesLikeThisPc(list));
     } finally {
       setLoadingDrives(false);
     }

@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
@@ -294,6 +295,8 @@ function hexSampleToBytes(hex?: string): Uint8Array {
 }
 
 const EMPTY_DISK_BYTES = new Uint8Array(0);
+const FAST_TEXT_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
+const LIST_VIRTUAL_ROW_HEIGHT = 40;
 
 export const App: React.FC = () => {
   const [activeScreen, setActiveScreen] = useState<'home' | 'explorer'>('home');
@@ -398,6 +401,40 @@ export const App: React.FC = () => {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const sessionInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const centerScrollRef = useRef<HTMLDivElement>(null);
+  const [scrollState, setScrollState] = useState<{
+    top: number;
+    height: number;
+    width: number;
+  }>({ top: 0, height: 640, width: 960 });
+
+  useEffect(() => {
+    const el = centerScrollRef.current;
+    if (!el || activeScreen !== 'explorer') return;
+    const syncSize = () => {
+      setScrollState((prev) =>
+        prev.height === el.clientHeight && prev.width === el.clientWidth
+          ? prev
+          : { ...prev, height: el.clientHeight || 640, width: el.clientWidth || 960 },
+      );
+    };
+    syncSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [activeScreen]);
+
+  useEffect(() => {
+    const el = centerScrollRef.current;
+    if (el) el.scrollTop = 0;
+  }, [selectedNode, viewMode]);
+
+  const handleCenterScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const target = e.currentTarget;
+    const nextTop = target.scrollTop;
+    setScrollState((prev) => (prev.top === nextTop ? prev : { ...prev, top: nextTop }));
+  }, []);
 
   useEffect(() => {
     const bridge = getDesktopBridge();
@@ -835,6 +872,7 @@ export const App: React.FC = () => {
   const navigateToNode = useCallback(
     (node: SelectedTreeNode) => {
       setSelectedNode(node);
+      setScrollState((prev) => (prev.top === 0 ? prev : { ...prev, top: 0 }));
       if (node.kind === 'all-types' || node.kind === 'family' || node.kind === 'ext') {
         setTreeMode('type');
       } else {
@@ -865,6 +903,7 @@ export const App: React.FC = () => {
     if (!target) return;
     setNavIndex(nextIdx);
     setSelectedNode(target);
+    setScrollState((prev) => (prev.top === 0 ? prev : { ...prev, top: 0 }));
     if (target.kind === 'all-types' || target.kind === 'family' || target.kind === 'ext') {
       setTreeMode('type');
     } else {
@@ -879,6 +918,7 @@ export const App: React.FC = () => {
     if (!target) return;
     setNavIndex(nextIdx);
     setSelectedNode(target);
+    setScrollState((prev) => (prev.top === 0 ? prev : { ...prev, top: 0 }));
     if (target.kind === 'all-types' || target.kind === 'family' || target.kind === 'ext') {
       setTreeMode('type');
     } else {
@@ -963,8 +1003,10 @@ export const App: React.FC = () => {
       const sample =
         entry.headerSample instanceof Uint8Array
           ? entry.headerSample
-          : new Uint8Array(entry.headerSample);
-      const res = identifyBuffer(sample);
+          : entry.headerSample
+            ? new Uint8Array(entry.headerSample)
+            : EMPTY_DISK_BYTES;
+      const res = sample.length > 0 ? identifyBuffer(sample) : null;
       const fallback = inferFallbackFromExt(entry.extensionHint);
 
       const hasDiskRuns = Boolean(entry.runs && entry.runs.length > 0);
@@ -1007,15 +1049,30 @@ export const App: React.FC = () => {
             ? (res?.calculatedSize ?? entry.size)
             : entry.size;
 
-      const origin =
-        entry.sourceKind === 'recycle-bin'
-          ? {
-              partitionId: 'recycle-bin',
-              partitionName: entry.partitionName || 'Windows Recycle Bin ($Recycle.Bin)',
-            }
-          : entry.sourceKind === 'folder'
-            ? { partitionId: 'folder-scan', partitionName: entry.originalPath || 'Scanned Folder' }
-            : (partResolver ? partResolver(entry.offset) : mapOffsetToPartition(entry.offset));
+      const origin = (() => {
+        if (entry.sourceKind === 'recycle-bin') {
+          return {
+            partitionId: 'recycle-bin',
+            partitionName: entry.partitionName || 'Windows Recycle Bin ($Recycle.Bin)',
+          };
+        }
+        if (entry.sourceKind === 'folder') {
+          return {
+            partitionId: 'folder-scan',
+            partitionName: entry.originalPath || 'Scanned Folder',
+          };
+        }
+        const resolvedOrigin = partResolver
+          ? partResolver(entry.offset)
+          : mapOffsetToPartition(entry.offset);
+        if (entry.partitionName) {
+          return {
+            partitionId: entry.isLostPartition ? 'lost-partition' : resolvedOrigin.partitionId,
+            partitionName: entry.partitionName,
+          };
+        }
+        return resolvedOrigin;
+      })();
 
       const assessment = computeRecoveryLikelihood({
         status,
@@ -1104,7 +1161,8 @@ export const App: React.FC = () => {
         recoveryChance: assessment.chance,
         recoveryTier: assessment.tier,
         recoveryReason: assessment.reason,
-        contentFingerprint: computeContentFingerprint(entry.size, sample),
+        contentFingerprint:
+          sample.length > 0 ? computeContentFingerprint(entry.size, sample) : `${entry.size}:0:0`,
         discoveryCrc32: entry.discoveryCrc32,
       };
     },
@@ -1183,9 +1241,14 @@ export const App: React.FC = () => {
       foundBytes: 0,
     });
 
+    let lastProgressCommitMs = 0;
+    let lastProgressPhase: string | undefined = effectiveStartPhase;
     const unsubProgress = bridge.onDriveScanProgress((ev) => {
       if (ev.scanId !== scanId || activeNativeScanIdRef.current !== scanId) return;
-      if (ev.phase) setScanPhase(ev.phase);
+      if (ev.phase && ev.phase !== lastProgressPhase) {
+        lastProgressPhase = ev.phase;
+        setScanPhase(ev.phase);
+      }
       if (ev.incomplete) setScanIncomplete(true);
       if (typeof ev.skippedSectors === 'number' && ev.skippedSectors > 0) {
         setSkippedBadSectors(ev.skippedSectors);
@@ -1196,6 +1259,11 @@ export const App: React.FC = () => {
       if (Array.isArray(ev.warnings) && ev.warnings.length > 0) {
         setScanWarnings((prev) => Array.from(new Set([...prev, ...ev.warnings!])));
       }
+      const now = performance.now();
+      if (ev.percent < 100 && now - lastProgressCommitMs < 120) {
+        return;
+      }
+      lastProgressCommitMs = now;
       setScanProgress({
         currentSector: Math.floor(ev.currentBytes / 512),
         totalSectors: Math.max(1, Math.floor(ev.totalBytes / 512)),
@@ -1206,35 +1274,35 @@ export const App: React.FC = () => {
       });
     });
 
+    const pendingNativeQueue: NativeScannedEntry[] = [];
+    const ingestedIds = new Set<string>();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushPendingNative = () => {
+      flushTimer = null;
+      if (activeNativeScanIdRef.current !== scanId || pendingNativeQueue.length === 0) return;
+      const chunk = pendingNativeQueue.splice(0, pendingNativeQueue.length);
+      const mappedChunk: ExplorerFileItem[] = [];
+      for (const e of chunk) {
+        if (ingestedIds.has(e.id)) continue;
+        ingestedIds.add(e.id);
+        mappedChunk.push(mapNativeEntryToExplorerItem(e, resolveLocalPart));
+      }
+      if (mappedChunk.length === 0) return;
+      startTransition(() => {
+        setCarvedItems((prev) => (prev.length === 0 ? mappedChunk : prev.concat(mappedChunk)));
+        setFocusedFileId((cur) => cur ?? mappedChunk[0]?.id ?? null);
+      });
+    };
+
     const unsubBatch = bridge.onDriveScanBatch((batchEv) => {
       if (batchEv.scanId !== scanId || activeNativeScanIdRef.current !== scanId || batchEv.entries.length === 0) return;
-      const incoming = batchEv.entries.map((e) =>
-        mapNativeEntryToExplorerItem(e, resolveLocalPart),
-      );
-      setCarvedItems((prev) => {
-        const byId = new Map(prev.map((x, idx) => [x.id, idx]));
-        let next = prev;
-        let mutated = false;
-        for (const item of incoming) {
-          const existingIdx = byId.get(item.id);
-          if (existingIdx !== undefined) {
-            if (!mutated) {
-              next = prev.slice();
-              mutated = true;
-            }
-            next[existingIdx] = item;
-          } else {
-            if (!mutated) {
-              next = prev.slice();
-              mutated = true;
-            }
-            byId.set(item.id, next.length);
-            next.push(item);
-          }
-        }
-        return mutated ? next : prev;
-      });
-      setFocusedFileId((cur) => cur ?? incoming[0]?.id ?? null);
+      for (const e of batchEv.entries) {
+        pendingNativeQueue.push(e);
+      }
+      if (flushTimer === null) {
+        flushTimer = setTimeout(flushPendingNative, 180);
+      }
     });
 
     const hasLostOnTarget = localAnalysis.partitions.some(
@@ -1272,6 +1340,12 @@ export const App: React.FC = () => {
         includeExisting: true,
       });
       if (activeNativeScanIdRef.current !== scanId) return;
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      flushPendingNative();
+
       const entries = Array.isArray(scanRes) ? scanRes : scanRes.entries;
       if (!Array.isArray(scanRes)) {
         if (scanRes.incomplete) setScanIncomplete(true);
@@ -1281,28 +1355,35 @@ export const App: React.FC = () => {
           setScanWarnings((prev) => Array.from(new Set([...prev, ...scanRes.warnings])));
         }
       }
-      const mapped = entries.map((e) => mapNativeEntryToExplorerItem(e, resolveLocalPart));
-      setCarvedItems((prev) => {
-        if (effectiveStartPhase === 'deep' && prev.length > 0) {
-          const next = prev.slice();
-          const byId = new Map(next.map((x, idx) => [x.id, idx]));
-          for (const item of mapped) {
-            const idx = byId.get(item.id);
-            if (idx !== undefined) {
-              next[idx] = item;
-            } else {
-              byId.set(item.id, next.length);
-              next.push(item);
-            }
-          }
-          return next;
+
+      // Only map entries not already streamed in via onDriveScanBatch to avoid redundant O(N) remapping
+      const unstreamed: ExplorerFileItem[] = [];
+      for (const e of entries) {
+        if (!ingestedIds.has(e.id)) {
+          ingestedIds.add(e.id);
+          unstreamed.push(mapNativeEntryToExplorerItem(e, resolveLocalPart));
         }
-        return mapped;
-      });
+      }
+      if (unstreamed.length > 0 || (effectiveStartPhase !== 'deep' && entries.length === 0)) {
+        startTransition(() => {
+          setCarvedItems((prev) => {
+            if (effectiveStartPhase === 'deep' || prev.length > 0) {
+              return unstreamed.length > 0 ? prev.concat(unstreamed) : prev;
+            }
+            return unstreamed;
+          });
+        });
+      }
       setIsScanning(false);
       setCompletedQuickOnly(effectiveMode === 'quick');
-      setFocusedFileId((cur) => (cur && mapped.some((x) => x.id === cur) ? cur : cur ?? mapped[0]?.id ?? null));
+      if (unstreamed[0]?.id) {
+        setFocusedFileId((cur) => cur ?? unstreamed[0].id);
+      }
     } finally {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
       unsubProgress();
       unsubBatch();
       if (activeNativeScanIdRef.current === scanId) {
@@ -1391,7 +1472,7 @@ export const App: React.FC = () => {
     try {
       const folderPath = await bridge.pickFolder();
       if (!folderPath) return;
-      const res = await bridge.scanFolder(folderPath);
+      const res = await bridge.scanFolder(folderPath, scanMode);
       if (res.warnings && res.warnings.length > 0) {
         setScanWarnings(Array.from(new Set(res.warnings)));
       }
@@ -1417,7 +1498,13 @@ export const App: React.FC = () => {
           `Indexed ${mapped.length} live/Shadow Copy files in "${folderPath}", but raw NTFS metadata lookup failed with an I/O or volume lock error.`,
         );
       } else if (mapped.length === 0) {
-        setMbrActionNotice(`No files found inside "${folderPath}".`);
+        const driveLabel =
+          typeof res.backingDrive === 'string'
+            ? res.backingDrive
+            : res.backingDrive?.devicePath || 'the physical drive';
+        setMbrActionNotice(
+          `No live or recoverable $MFT/$UsnJrnl records matched "${folderPath}". Folder scan inspects metadata only—to carve raw deleted signatures when $MFT records were reused, select ${driveLabel} on Home and run Quick + Deep Scan.`,
+        );
       }
     } catch {
       setLoadError('Could not read the selected folder.');
@@ -1435,7 +1522,7 @@ export const App: React.FC = () => {
       return;
     }
     try {
-      const res = await bridge.scanDesktop();
+      const res = await bridge.scanDesktop(scanMode);
       if (res.warnings && res.warnings.length > 0) {
         setScanWarnings(Array.from(new Set(res.warnings)));
       }
@@ -1461,7 +1548,9 @@ export const App: React.FC = () => {
           `Indexed ${mapped.length} Desktop / Shadow Copy files, but raw NTFS metadata lookup failed with an I/O or volume lock error.`,
         );
       } else if (mapped.length === 0) {
-        setMbrActionNotice('No files found inside Windows Desktop.');
+        setMbrActionNotice(
+          'No live or deleted Desktop metadata entries found. Select the backing physical drive on Home with Quick + Deep Scan to carve unlinked file signatures.',
+        );
       }
     } catch {
       setLoadError('Could not read the Windows Desktop folder.');
@@ -1479,7 +1568,7 @@ export const App: React.FC = () => {
       return;
     }
     try {
-      const res = await bridge.scanRecycleBin();
+      const res = await bridge.scanRecycleBin(scanMode);
       if (res.warnings && res.warnings.length > 0) {
         setScanWarnings(Array.from(new Set(res.warnings)));
       }
@@ -1511,7 +1600,7 @@ export const App: React.FC = () => {
         );
       } else if (mapped.length === 0) {
         setMbrActionNotice(
-          `No live or emptied Recycle Bin entries found${res.scannedVolumes?.length ? ` on ${res.scannedVolumes.join(', ')}` : ''}.`,
+          `No live or emptied Recycle Bin metadata entries found${res.scannedVolumes?.length ? ` on ${res.scannedVolumes.join(', ')}` : ''}. Select the physical drive on Home with Quick + Deep Scan to carve deleted signatures directly.`,
         );
       }
     } catch {
@@ -1878,6 +1967,7 @@ export const App: React.FC = () => {
             `Repaired ${target.filename} and saved to "${ipcRes.outputPath}" (${ipcRes.note}).`,
           );
           const repairedSize = ipcRes.repairedSize || target.size;
+          const preservedSizeEstimated = Boolean(target.sizeEstimated);
           const markRepaired = (list: ExplorerFileItem[]) =>
             list.map((item) =>
               item.id === target.id
@@ -1887,15 +1977,15 @@ export const App: React.FC = () => {
                     status: 'OK' as const,
                     size: repairedSize,
                     calculatedSize: repairedSize,
-                    sizeEstimated: false,
+                    sizeEstimated: preservedSizeEstimated,
                     sourceRef: {
                       kind: 'native-file' as const,
                       devicePath: ipcRes.outputPath!,
                       offset: 0,
                       size: repairedSize,
                     },
-                    recoveryChance: Math.max(item.recoveryChance, 95),
-                    recoveryTier: 'high' as const,
+                    recoveryChance: preservedSizeEstimated ? Math.min(item.recoveryChance, 74) : Math.max(item.recoveryChance, 95),
+                    recoveryTier: preservedSizeEstimated ? ('medium' as const) : ('high' as const),
                     recoveryReason: `${ipcRes.note} · Saved to ${ipcRes.outputPath}`,
                   }
                 : item,
@@ -1917,6 +2007,7 @@ export const App: React.FC = () => {
       repairNote = rep.note;
     }
 
+    const preservedSizeEstimated = Boolean(target.sizeEstimated);
     const assessment = computeRecoveryLikelihood({
       status: 'OK',
       size: repairedData.length,
@@ -1926,6 +2017,7 @@ export const App: React.FC = () => {
       extension: target.extension,
       data: repairedData,
       repaired: true,
+      sizeEstimated: preservedSizeEstimated,
       ntfsCompressed: target.ntfsCompressed,
       ntfsEncrypted: target.ntfsEncrypted,
     });
@@ -1938,7 +2030,7 @@ export const App: React.FC = () => {
               size: repairedData!.length,
               calculatedSize: repairedData!.length,
               status: 'OK' as const,
-              sizeEstimated: false,
+              sizeEstimated: preservedSizeEstimated,
               repaired: true,
               sourceRef: {
                 kind: 'memory' as const,
@@ -2055,16 +2147,16 @@ export const App: React.FC = () => {
       let cmp = 0;
       switch (sortKey) {
         case 'name':
-          cmp = a.filename.localeCompare(b.filename);
+          cmp = FAST_TEXT_COLLATOR.compare(a.filename, b.filename);
           break;
         case 'date':
           cmp = (a.modifiedAt ?? -1) - (b.modifiedAt ?? -1);
           break;
         case 'origin':
-          cmp = a.partitionName.localeCompare(b.partitionName);
+          cmp = FAST_TEXT_COLLATOR.compare(a.partitionName, b.partitionName);
           break;
         case 'type':
-          cmp = a.extension.localeCompare(b.extension);
+          cmp = a.extension === b.extension ? 0 : a.extension < b.extension ? -1 : 1;
           break;
         case 'size':
           cmp = a.size - b.size;
@@ -2398,6 +2490,80 @@ export const App: React.FC = () => {
     return Array.from(map.entries()).map(([label, items]) => ({ label, items }));
   }, [visibleItems, groupBy, sessionReferenceMs]);
 
+  const flatTableRows = useMemo(() => {
+    if (viewMode !== 'list') return [];
+    const rows: Array<
+      | { kind: 'group'; label: string; count: number; collapsed: boolean }
+      | { kind: 'item'; item: ExplorerFileItem }
+    > = [];
+    for (const section of groupedSections) {
+      const isCollapsed = section.label !== '' && collapsedGroups.has(section.label);
+      if (section.label) {
+        rows.push({
+          kind: 'group',
+          label: section.label,
+          count: section.items.length,
+          collapsed: isCollapsed,
+        });
+      }
+      if (!isCollapsed) {
+        for (const item of section.items) {
+          rows.push({ kind: 'item', item });
+        }
+      }
+    }
+    return rows;
+  }, [viewMode, groupedSections, collapsedGroups]);
+
+  const gridCols = useMemo(() => {
+    const w = scrollState.width || 960;
+    if (gridThumbSize === 'sm') return w < 640 ? 3 : w < 1024 ? 4 : 6;
+    if (gridThumbSize === 'lg') return w < 640 ? 1 : w < 1024 ? 2 : 3;
+    return w < 640 ? 2 : w < 1024 ? 3 : 4;
+  }, [scrollState.width, gridThumbSize]);
+
+  const gridRowHeight = gridThumbSize === 'sm' ? 148 : gridThumbSize === 'lg' ? 204 : 168;
+
+  const flatGridLayout = useMemo(() => {
+    if (viewMode !== 'grid') {
+      return { rows: [] as Array<{ kind: 'group'; label: string; count: number; collapsed: boolean; y: number; h: number } | { kind: 'grid-row'; items: ExplorerFileItem[]; key: string; y: number; h: number }>, totalHeight: 0 };
+    }
+    const rows: Array<
+      | { kind: 'group'; label: string; count: number; collapsed: boolean; y: number; h: number }
+      | { kind: 'grid-row'; items: ExplorerFileItem[]; key: string; y: number; h: number }
+    > = [];
+    let y = 0;
+    for (const section of groupedSections) {
+      const isCollapsed = section.label !== '' && collapsedGroups.has(section.label);
+      if (section.label) {
+        const h = 42;
+        rows.push({
+          kind: 'group',
+          label: section.label,
+          count: section.items.length,
+          collapsed: isCollapsed,
+          y,
+          h,
+        });
+        y += h;
+      }
+      if (!isCollapsed) {
+        for (let i = 0; i < section.items.length; i += gridCols) {
+          const slice = section.items.slice(i, i + gridCols);
+          rows.push({
+            kind: 'grid-row',
+            items: slice,
+            key: `${section.label || 'all'}-${i}`,
+            y,
+            h: gridRowHeight,
+          });
+          y += gridRowHeight;
+        }
+      }
+    }
+    return { rows, totalHeight: y };
+  }, [viewMode, groupedSections, collapsedGroups, gridCols, gridRowHeight]);
+
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) {
       setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
@@ -2609,7 +2775,6 @@ export const App: React.FC = () => {
     !keepCorrupted ||
     unallocatedOnly ||
     hideDuplicates ||
-    groupBy !== 'none' ||
     deletedFilter !== 'all' ||
     statusFilter !== 'all' ||
     likelihoodFilter !== 'all' ||
@@ -2844,9 +3009,9 @@ export const App: React.FC = () => {
         </div>
       ) : (
         <>
-          {/* Explorer Navigation, Breadcrumb, View Toggle, Filter & Search Toolbar (Screenshots 1 & 2) */}
-          <div className="h-11 shrink-0 bg-[#1D2028] border-b border-[#2A2E39] px-4 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
+          {/* Explorer Navigation, Breadcrumb, Sort, Group, View Toggle, Filter & Search Toolbar */}
+          <div className="min-h-11 shrink-0 bg-[#1D2028] border-b border-[#2A2E39] px-4 py-1.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-[180px] flex-1">
               <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
@@ -2928,8 +3093,8 @@ export const App: React.FC = () => {
               </nav>
             </div>
 
-            {/* Right Toolbar: Deleted Toggle, View Toggle, Filter & Search */}
-            <div className="flex items-center gap-2 shrink-0">
+            {/* Right Toolbar: Deleted Toggle, Sort By, Group By, View Toggle, Filter & Search */}
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <div
                 className="flex items-center bg-[#262B36] rounded border border-[#343A48] p-0.5 text-[11px]"
                 role="group"
@@ -2955,10 +3120,66 @@ export const App: React.FC = () => {
                 ))}
               </div>
 
+              <div className="flex items-center bg-[#262B36] rounded border border-[#343A48] overflow-hidden text-[11px] shrink-0">
+                <select
+                  aria-label="Sort files by"
+                  value={sortKey}
+                  onChange={(e) => setSortKey(e.target.value as SortKey)}
+                  className="bg-transparent pl-2 pr-1 py-1 text-slate-200 focus:outline-none cursor-pointer"
+                  title="Sort files by"
+                >
+                  <option value="name" className="bg-[#222630] text-slate-100">Sort: Name</option>
+                  <option value="date" className="bg-[#222630] text-slate-100">Sort: Date</option>
+                  <option value="type" className="bg-[#222630] text-slate-100">Sort: Type</option>
+                  <option value="size" className="bg-[#222630] text-slate-100">Sort: Size</option>
+                  <option value="likelihood" className="bg-[#222630] text-slate-100">Sort: Health</option>
+                  <option value="origin" className="bg-[#222630] text-slate-100">Sort: Origin</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                  className="px-1.5 py-1 border-l border-[#343A48] text-slate-300 hover:text-white hover:bg-[#2F3644] inline-flex items-center gap-0.5 whitespace-nowrap"
+                  title={sortDir === 'asc' ? 'Ascending order (click to flip)' : 'Descending order (click to flip)'}
+                  aria-label={sortDir === 'asc' ? 'Sort ascending' : 'Sort descending'}
+                >
+                  {sortDir === 'asc' ? (
+                    <>
+                      <ArrowUp className="w-3 h-3" />
+                      <span>Asc</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDown className="w-3 h-3" />
+                      <span>Desc</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <select
+                aria-label="Group files by"
+                value={groupBy}
+                onChange={(e) => {
+                  setGroupBy(e.target.value as GroupByKey);
+                  setCollapsedGroups(new Set());
+                }}
+                className="px-2 py-1 rounded bg-[#262B36] border border-[#343A48] text-[11px] text-slate-200 focus:outline-none focus:border-[#3A7AFE] cursor-pointer shrink-0"
+                title="Group files by"
+              >
+                <option value="none" className="bg-[#222630] text-slate-100">Group: None</option>
+                <option value="likelihood" className="bg-[#222630] text-slate-100">Group: Health</option>
+                <option value="type" className="bg-[#222630] text-slate-100">Group: Type</option>
+                <option value="origin" className="bg-[#222630] text-slate-100">Group: Origin</option>
+                <option value="date" className="bg-[#222630] text-slate-100">Group: Date</option>
+              </select>
+
               <div className="flex items-center bg-[#262B36] rounded border border-[#343A48] p-0.5">
                 <button
                   type="button"
-                  onClick={() => setViewMode('list')}
+                  onClick={() => {
+                    setViewMode('list');
+                    setScrollState((prev) => (prev.top === 0 ? prev : { ...prev, top: 0 }));
+                  }}
                   className={`p-1 rounded-xs transition-colors ${
                     viewMode === 'list' ? 'bg-[#363D4E] text-white' : 'text-slate-400 hover:text-slate-200'
                   }`}
@@ -2969,7 +3190,10 @@ export const App: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setViewMode('grid')}
+                  onClick={() => {
+                    setViewMode('grid');
+                    setScrollState((prev) => (prev.top === 0 ? prev : { ...prev, top: 0 }));
+                  }}
                   className={`p-1 rounded-xs transition-colors ${
                     viewMode === 'grid' ? 'bg-[#363D4E] text-white' : 'text-slate-400 hover:text-slate-200'
                   }`}
@@ -3007,7 +3231,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setFilterOpen(true)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
                   hasCustomFilters
                     ? 'bg-[#3A7AFE]/20 border-[#3A7AFE] text-[#60A5FA]'
                     : 'bg-[#262B36] border-[#343A48] text-slate-200 hover:bg-[#2F3644]'
@@ -3017,7 +3241,7 @@ export const App: React.FC = () => {
                 Filter
               </button>
 
-              <div className="relative w-52 lg:w-60">
+              <div className="relative w-44 xl:w-52 shrink-0">
                 <input
                   ref={searchInputRef}
                   type="text"
@@ -3220,8 +3444,12 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {/* Center File Table or Grid */}
-          <div className="flex-1 min-h-0 overflow-y-auto">
+          {/* Center Virtualized File Table or Grid */}
+          <div
+            ref={centerScrollRef}
+            onScroll={handleCenterScroll}
+            className="flex-1 min-h-0 overflow-y-auto"
+          >
             {visibleItems.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center p-8 text-center text-xs text-slate-400 space-y-2 animate-row-fade">
                 <FileQuestion className="w-8 h-8 text-slate-600" />
@@ -3239,195 +3467,234 @@ export const App: React.FC = () => {
                 </div>
               </div>
             ) : viewMode === 'list' ? (
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="sticky top-0 z-10 bg-[#1D2028] border-b border-[#2A2E39] text-slate-400 select-none">
-                  <tr>
-                    <th className="w-10 py-2.5 pl-4 pr-2">
-                      <input
-                        type="checkbox"
-                        checked={allVisibleChecked}
-                        onChange={toggleAllVisible}
-                        aria-label="Select all visible files"
-                        className="w-3.5 h-3.5 rounded-xs border-[#464E5E] bg-[#16181F] text-[#3A7AFE] cursor-pointer"
-                      />
-                    </th>
-                    <th
-                      onClick={() => toggleSort('name')}
-                      className="py-2.5 px-2 font-medium cursor-pointer hover:text-slate-200"
-                    >
-                      Name {sortKey === 'name' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
-                    </th>
-                    <th
-                      onClick={() => toggleSort('date')}
-                      className="py-2.5 px-2 font-medium cursor-pointer hover:text-slate-200 hidden lg:table-cell"
-                    >
-                      Date Modified {sortKey === 'date' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
-                    </th>
-                    <th
-                      onClick={() => toggleSort('type')}
-                      className="py-2.5 px-2 font-medium cursor-pointer hover:text-slate-200"
-                    >
-                      Type {sortKey === 'type' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
-                    </th>
-                    <th
-                      onClick={() => toggleSort('size')}
-                      className="py-2.5 pl-2 pr-4 font-medium cursor-pointer hover:text-slate-200 text-right"
-                    >
-                      Size {sortKey === 'size' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#232732]">
-                  {groupedSections.map((section) => {
-                    const isCollapsed = section.label !== '' && collapsedGroups.has(section.label);
-                    return (
-                      <React.Fragment key={section.label || 'all'}>
-                        {section.label && (
+              (() => {
+                const overscan = 12;
+                const vStart = Math.max(
+                  0,
+                  Math.floor(scrollState.top / LIST_VIRTUAL_ROW_HEIGHT) - overscan,
+                );
+                const vEnd = Math.min(
+                  flatTableRows.length,
+                  Math.ceil((scrollState.top + scrollState.height) / LIST_VIRTUAL_ROW_HEIGHT) + overscan,
+                );
+                const topSpacer = vStart * LIST_VIRTUAL_ROW_HEIGHT;
+                const bottomSpacer = Math.max(
+                  0,
+                  (flatTableRows.length - vEnd) * LIST_VIRTUAL_ROW_HEIGHT,
+                );
+                const windowRows = flatTableRows.slice(vStart, vEnd);
+
+                return (
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 z-10 bg-[#1D2028] border-b border-[#2A2E39] text-slate-400 select-none">
+                      <tr>
+                        <th className="w-10 py-2.5 pl-4 pr-2">
+                          <input
+                            type="checkbox"
+                            checked={allVisibleChecked}
+                            onChange={toggleAllVisible}
+                            aria-label="Select all visible files"
+                            className="w-3.5 h-3.5 rounded-xs border-[#464E5E] bg-[#16181F] text-[#3A7AFE] cursor-pointer"
+                          />
+                        </th>
+                        <th
+                          onClick={() => toggleSort('name')}
+                          className="py-2.5 px-2 font-medium cursor-pointer hover:text-slate-200"
+                        >
+                          Name {sortKey === 'name' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                        </th>
+                        <th
+                          onClick={() => toggleSort('date')}
+                          className="py-2.5 px-2 font-medium cursor-pointer hover:text-slate-200 hidden lg:table-cell"
+                        >
+                          Date Modified {sortKey === 'date' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                        </th>
+                        <th
+                          onClick={() => toggleSort('type')}
+                          className="py-2.5 px-2 font-medium cursor-pointer hover:text-slate-200"
+                        >
+                          Type {sortKey === 'type' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                        </th>
+                        <th
+                          onClick={() => toggleSort('size')}
+                          className="py-2.5 pl-2 pr-4 font-medium cursor-pointer hover:text-slate-200 text-right"
+                        >
+                          Size {sortKey === 'size' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#232732]">
+                      {topSpacer > 0 && (
+                        <tr aria-hidden="true" style={{ height: topSpacer }}>
+                          <td colSpan={5} />
+                        </tr>
+                      )}
+                      {windowRows.map((row) => {
+                        if (row.kind === 'group') {
+                          return (
+                            <tr
+                              key={`grp-${row.label}`}
+                              onClick={() =>
+                                setCollapsedGroups((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(row.label)) next.delete(row.label);
+                                  else next.add(row.label);
+                                  return next;
+                                })
+                              }
+                              className="h-10 bg-[#1D2028] cursor-pointer hover:bg-[#242833] select-none"
+                            >
+                              <td colSpan={5} className="px-4 py-2 font-semibold text-slate-200">
+                                <div className="flex items-center gap-2">
+                                  {row.collapsed ? (
+                                    <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                                  ) : (
+                                    <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                                  )}
+                                  <span>{row.label}</span>
+                                  <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                                    ({row.count})
+                                  </span>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        }
+                        const item = row.item;
+                        const isFocused = focusedFileId === item.id;
+                        const isChecked = checkedIds.has(item.id);
+                        return (
                           <tr
-                            onClick={() =>
-                              setCollapsedGroups((prev) => {
-                                const next = new Set(prev);
-                                if (next.has(section.label)) next.delete(section.label);
-                                else next.add(section.label);
-                                return next;
-                              })
-                            }
-                            className="bg-[#1D2028] cursor-pointer hover:bg-[#242833] select-none"
+                            key={item.id}
+                            onClick={() => setFocusedFileId(item.id)}
+                            onDoubleClick={() => {
+                              setFocusedFileId(item.id);
+                              setLightboxOpen(true);
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setFocusedFileId(item.id);
+                              setContextMenu({ x: e.clientX, y: e.clientY, item });
+                            }}
+                            className={`group h-10 cursor-pointer transition-colors duration-75 ${
+                              isFocused
+                                ? 'bg-[#2C3444] text-white'
+                                : 'hover:bg-[#232732] text-slate-200'
+                            }`}
                           >
-                            <td colSpan={5} className="px-4 py-2 font-semibold text-slate-200">
-                              <div className="flex items-center gap-2">
-                                {isCollapsed ? (
-                                  <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
-                                ) : (
-                                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                            <td
+                              className="py-1.5 pl-4 pr-2"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleFileCheck(item.id);
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => {}}
+                                aria-label={`Select ${item.filename}`}
+                                className="w-3.5 h-3.5 rounded-xs border-[#464E5E] bg-[#16181F] text-[#3A7AFE] cursor-pointer"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <FileThumbnail item={item} size="sm" />
+                                <span className="truncate">{item.filename}</span>
+                                {item.scanPhase === 'vss' && (
+                                  <span className="px-1 py-0.5 rounded-xs bg-indigo-500/15 border border-indigo-400/30 text-[9px] font-mono text-indigo-300 shrink-0">
+                                    VSS
+                                  </span>
                                 )}
-                                <span>{section.label}</span>
-                                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                                  ({section.items.length})
-                                </span>
+                                {item.scanPhase === 'usn' && (
+                                  <span className="px-1 py-0.5 rounded-xs bg-amber-500/15 border border-amber-400/30 text-[9px] font-mono text-amber-300 shrink-0">
+                                    USN
+                                  </span>
+                                )}
+                                {item.isDeleted && item.scanPhase !== 'vss' && item.scanPhase !== 'usn' && (
+                                  <span className="px-1 py-0.5 rounded-xs bg-rose-500/15 border border-rose-400/25 text-[9px] font-mono text-rose-300 shrink-0">
+                                    DEL
+                                  </span>
+                                )}
                               </div>
                             </td>
+                            <td className="py-1.5 px-2 font-mono text-slate-400 tabular-nums whitespace-nowrap hidden lg:table-cell">
+                              {formatShortDate(item.modifiedAt)}
+                            </td>
+                            <td className="py-1.5 px-2 text-slate-300 uppercase whitespace-nowrap">
+                              {item.extension} File
+                            </td>
+                            <td className="py-1.5 pl-2 pr-4 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
+                              {formatBytes(item.size)}
+                            </td>
                           </tr>
-                        )}
-
-                        {!isCollapsed &&
-                          section.items.map((item) => {
-                            const isFocused = focusedFileId === item.id;
-                            const isChecked = checkedIds.has(item.id);
-                            return (
-                              <tr
-                                key={item.id}
-                                onClick={() => setFocusedFileId(item.id)}
-                                onDoubleClick={() => {
-                                  setFocusedFileId(item.id);
-                                  setLightboxOpen(true);
-                                }}
-                                onContextMenu={(e) => {
-                                  e.preventDefault();
-                                  setFocusedFileId(item.id);
-                                  setContextMenu({ x: e.clientX, y: e.clientY, item });
-                                }}
-                                className={`group cursor-pointer transition-colors duration-100 animate-row-fade ${
-                                  isFocused
-                                    ? 'bg-[#2C3444] text-white'
-                                    : 'hover:bg-[#232732] text-slate-200'
-                                }`}
-                              >
-                                <td
-                                  className="py-2 pl-4 pr-2"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    toggleFileCheck(item.id);
-                                  }}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={isChecked}
-                                    onChange={() => {}}
-                                    aria-label={`Select ${item.filename}`}
-                                    className="w-3.5 h-3.5 rounded-xs border-[#464E5E] bg-[#16181F] text-[#3A7AFE] cursor-pointer"
-                                  />
-                                </td>
-                                <td className="py-2 px-2">
-                                  <div className="flex items-center gap-2.5 min-w-0">
-                                    <FileThumbnail item={item} size="sm" />
-                                    <span className="truncate">{item.filename}</span>
-                                    {item.scanPhase === 'vss' && (
-                                      <span className="px-1 py-0.5 rounded-xs bg-indigo-500/15 border border-indigo-400/30 text-[9px] font-mono text-indigo-300 shrink-0">
-                                        VSS
-                                      </span>
-                                    )}
-                                    {item.scanPhase === 'usn' && (
-                                      <span className="px-1 py-0.5 rounded-xs bg-amber-500/15 border border-amber-400/30 text-[9px] font-mono text-amber-300 shrink-0">
-                                        USN
-                                      </span>
-                                    )}
-                                    {item.isDeleted && item.scanPhase !== 'vss' && item.scanPhase !== 'usn' && (
-                                      <span className="px-1 py-0.5 rounded-xs bg-rose-500/15 border border-rose-400/25 text-[9px] font-mono text-rose-300 shrink-0">
-                                        DEL
-                                      </span>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="py-2 px-2 font-mono text-slate-400 tabular-nums whitespace-nowrap hidden lg:table-cell">
-                                  {formatShortDate(item.modifiedAt)}
-                                </td>
-                                <td className="py-2 px-2 text-slate-300 uppercase whitespace-nowrap">
-                                  {item.extension} File
-                                </td>
-                                <td className="py-2 pl-2 pr-4 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
-                                  {formatBytes(item.size)}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                      </React.Fragment>
-                    );
-                  })}
-                </tbody>
-              </table>
-            ) : (
-              <div className="p-4 space-y-5">
-                {groupedSections.map((section) => {
-                  const isCollapsed = section.label !== '' && collapsedGroups.has(section.label);
-                  return (
-                    <div key={section.label || 'grid-all'} className="space-y-3">
-                      {section.label && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCollapsedGroups((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(section.label)) next.delete(section.label);
-                              else next.add(section.label);
-                              return next;
-                            })
-                          }
-                          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded bg-[#1D2028] border border-[#2A2E39] text-xs font-semibold text-slate-200 hover:bg-[#242833]"
-                        >
-                          {isCollapsed ? (
-                            <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
-                          ) : (
-                            <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                          )}
-                          <span>{section.label}</span>
-                          <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                            ({section.items.length})
-                          </span>
-                        </button>
+                        );
+                      })}
+                      {bottomSpacer > 0 && (
+                        <tr aria-hidden="true" style={{ height: bottomSpacer }}>
+                          <td colSpan={5} />
+                        </tr>
                       )}
+                    </tbody>
+                  </table>
+                );
+              })()
+            ) : (
+              (() => {
+                const { rows, totalHeight } = flatGridLayout;
+                const minY = Math.max(0, scrollState.top - gridRowHeight * 2);
+                const maxY = scrollState.top + scrollState.height + gridRowHeight * 2;
+                let gStart = 0;
+                while (gStart < rows.length && rows[gStart].y + rows[gStart].h < minY) gStart++;
+                let gEnd = gStart;
+                while (gEnd < rows.length && rows[gEnd].y <= maxY) gEnd++;
+                const visibleGridRows = rows.slice(gStart, gEnd);
+                const topPad = gStart < rows.length ? rows[gStart].y : totalHeight;
+                const bottomPad =
+                  gEnd < rows.length ? Math.max(0, totalHeight - rows[gEnd].y) : 0;
 
-                      {!isCollapsed && (
+                return (
+                  <div className="p-4">
+                    {topPad > 0 && <div style={{ height: topPad }} />}
+                    {visibleGridRows.map((row) => {
+                      if (row.kind === 'group') {
+                        return (
+                          <div key={`grid-grp-${row.label}`} className="pb-2.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCollapsedGroups((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(row.label)) next.delete(row.label);
+                                  else next.add(row.label);
+                                  return next;
+                                })
+                              }
+                              className="w-full h-8 flex items-center gap-2 px-2.5 rounded bg-[#1D2028] border border-[#2A2E39] text-xs font-semibold text-slate-200 hover:bg-[#242833]"
+                            >
+                              {row.collapsed ? (
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                              )}
+                              <span>{row.label}</span>
+                              <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                                ({row.count})
+                              </span>
+                            </button>
+                          </div>
+                        );
+                      }
+                      return (
                         <div
-                          className={`grid gap-3 ${
-                            gridThumbSize === 'sm'
-                              ? 'grid-cols-3 sm:grid-cols-4 lg:grid-cols-6'
-                              : gridThumbSize === 'lg'
-                                ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'
-                                : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4'
-                          }`}
+                          key={row.key}
+                          className="grid gap-3 pb-3"
+                          style={{
+                            gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
+                            height: row.h,
+                          }}
                         >
-                          {section.items.map((item) => {
+                          {row.items.map((item) => {
                             const isFocused = focusedFileId === item.id;
                             const isChecked = checkedIds.has(item.id);
                             const lbc = likelihoodBadgeClasses(item.recoveryTier);
@@ -3446,10 +3713,10 @@ export const App: React.FC = () => {
                                   setFocusedFileId(item.id);
                                   setContextMenu({ x: e.clientX, y: e.clientY, item });
                                 }}
-                                className={`group rounded-md border p-3 cursor-pointer transition-all duration-150 relative animate-row-fade ${
+                                className={`group rounded-md border p-3 cursor-pointer transition-colors duration-100 relative overflow-hidden ${
                                   isFocused
                                     ? 'bg-[#2C3444] border-[#3A7AFE]'
-                                    : 'bg-[#20242D] border-[#2C313E] hover:bg-[#272C37] hover:-translate-y-0.5'
+                                    : 'bg-[#20242D] border-[#2C313E] hover:bg-[#272C37]'
                                 }`}
                               >
                                 <input
@@ -3466,7 +3733,7 @@ export const App: React.FC = () => {
                                   {item.recoveryChance}%
                                 </span>
 
-                                <div className="flex justify-center py-4 relative">
+                                <div className="flex justify-center py-3 relative">
                                   <FileThumbnail item={item} size={thumbSize} />
                                   {(item.family === 'Pictures' || item.family === 'Videos') && (
                                     <button
@@ -3487,18 +3754,19 @@ export const App: React.FC = () => {
                                 <div className="text-xs text-slate-100 truncate text-center">
                                   {item.filename}
                                 </div>
-                                <div className="text-[11px] text-slate-400 text-center tabular-nums mt-0.5">
+                                <div className="text-[11px] text-slate-400 text-center tabular-nums mt-0.5 truncate">
                                   {item.extension.toUpperCase()} · {formatBytes(item.size)}
                                 </div>
                               </div>
                             );
                           })}
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                      );
+                    })}
+                    {bottomPad > 0 && <div style={{ height: bottomPad }} />}
+                  </div>
+                );
+              })()
             )}
           </div>
         </main>
@@ -3880,9 +4148,6 @@ export const App: React.FC = () => {
           hideDuplicates={hideDuplicates}
           unallocatedOnly={unallocatedOnly}
           gridThumbSize={gridThumbSize}
-          sortKey={sortKey}
-          sortDir={sortDir}
-          groupBy={groupBy}
           onChangeBlockSize={setBlockSize}
           onChangeParanoid={setParanoid}
           onChangeKeepCorrupted={setKeepCorrupted}
@@ -3894,12 +4159,6 @@ export const App: React.FC = () => {
           onChangeHideDuplicates={setHideDuplicates}
           onChangeUnallocatedOnly={setUnallocatedOnly}
           onChangeGridThumbSize={setGridThumbSize}
-          onChangeSortKey={setSortKey}
-          onChangeSortDir={setSortDir}
-          onChangeGroupBy={(val) => {
-            setGroupBy(val);
-            setCollapsedGroups(new Set());
-          }}
           onApplyAndRescan={() => {
             if (nativeDriveTargetRef.current) {
               const t = nativeDriveTargetRef.current;

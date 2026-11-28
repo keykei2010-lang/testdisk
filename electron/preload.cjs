@@ -18,8 +18,8 @@ contextBridge.exposeInMainWorld('desktopBridge', {
   listWindowsVolumes: () => ipcRenderer.invoke('win:list-volumes'),
   listBitLockerVolumes: () => ipcRenderer.invoke('win:list-bitlocker'),
   unlockBitLocker: (params) => ipcRenderer.invoke('win:unlock-bitlocker', params),
-  readDiskBytes: (devicePath, startByte, maxBytes, tskInode, tskOffset, sectorSize) =>
-    ipcRenderer.invoke('win:read-disk-bytes', { devicePath, startByte, maxBytes, tskInode, tskOffset, sectorSize }),
+  readDiskBytes: (devicePath, startByte, maxBytes, tskInode, tskOffset, sectorSize, runs) =>
+    ipcRenderer.invoke('win:read-disk-bytes', { devicePath, startByte, maxBytes, tskInode, tskOffset, sectorSize, runs }),
   readDiskBytesDetailed: (devicePath, startByte, maxBytes, tskInode, tskOffset, sectorSize) =>
     ipcRenderer.invoke('win:read-disk-bytes-detailed', { devicePath, startByte, maxBytes, tskInode, tskOffset, sectorSize }),
   probeVideoPreview: (params) => ipcRenderer.invoke('win:probe-video-preview', params),
@@ -27,9 +27,9 @@ contextBridge.exposeInMainWorld('desktopBridge', {
   identifyFilesNative: (filePaths) => ipcRenderer.invoke('win:identify-files', filePaths),
   pickDiskImage: () => ipcRenderer.invoke('win:pick-disk-image'),
   pickFolder: () => ipcRenderer.invoke('win:pick-folder'),
-  scanFolder: (folderPath) => ipcRenderer.invoke('win:scan-folder', folderPath),
-  scanRecycleBin: () => ipcRenderer.invoke('win:scan-recycle-bin'),
-  scanDesktop: () => ipcRenderer.invoke('win:scan-desktop'),
+  scanFolder: (folderPath, scanMode) => ipcRenderer.invoke('win:scan-folder', folderPath, scanMode),
+  scanRecycleBin: (scanMode) => ipcRenderer.invoke('win:scan-recycle-bin', scanMode),
+  scanDesktop: (scanMode) => ipcRenderer.invoke('win:scan-desktop', scanMode),
   scanLostPartitions: (params) => ipcRenderer.invoke('win:scan-lost-partitions', params),
   startDriveScan: (params) => ipcRenderer.invoke('win:start-drive-scan', params),
   pauseDriveScan: (scanId) => ipcRenderer.invoke('win:pause-drive-scan', scanId),

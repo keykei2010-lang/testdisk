@@ -130,8 +130,22 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     focusedFile?.family === 'Pictures' ||
     focusedFile?.family === 'Audio' ||
     focusedFile?.family === 'Videos';
+  const [hydratedPreviewState, setHydratedPreviewState] = useState<{
+    fileId: string;
+    bytes: Uint8Array;
+  } | null>(null);
+  const [remoteSectorState, setRemoteSectorState] = useState<{
+    key: string;
+    bytes: Uint8Array;
+  } | null>(null);
+  const effectiveFileData =
+    focusedFile && focusedFile.data.length > 0
+      ? focusedFile.data
+      : focusedFile && hydratedPreviewState?.fileId === focusedFile.id
+        ? hydratedPreviewState.bytes
+        : focusedFile?.data;
   const previewCacheKey = focusedFile
-    ? `${focusedFile.id}:${focusedFile.repaired ? '1' : '0'}:${focusedFile.data.byteLength}`
+    ? `${focusedFile.id}:${focusedFile.repaired ? '1' : '0'}:${effectiveFileData?.byteLength ?? 0}`
     : 'none';
   const previewUrl = useMediaUrl({
     enabled: Boolean(focusedFile && isPreviewMedia),
@@ -139,7 +153,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     browserFile: focusedFile?.sourceRef?.browserFile,
     nativeKind: focusedFile?.sourceRef?.kind,
     devicePath: focusedFile?.sourceRef?.devicePath,
-    data: focusedFile?.data,
+    data: effectiveFileData,
     mimeType: focusedFile?.mimeType,
   });
   const [failedPreviewUrl, setFailedPreviewUrl] = useState<string | null>(null);
@@ -147,14 +161,6 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
   const [videoProbeState, setVideoProbeState] = useState<{
     fileId: string;
     result: VideoPreviewResult | null;
-  } | null>(null);
-  const [loadedHexState, setLoadedHexState] = useState<{
-    fileId: string;
-    bytes: Uint8Array;
-  } | null>(null);
-  const [remoteSectorState, setRemoteSectorState] = useState<{
-    key: string;
-    bytes: Uint8Array;
   } | null>(null);
 
   useEffect(() => {
@@ -178,6 +184,12 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
 
   useEffect(() => {
     if (!desktop || !focusedFile || focusedFile.family !== 'Videos') return;
+    const vidData =
+      focusedFile.data.byteLength > 0
+        ? focusedFile.data
+        : hydratedPreviewState?.fileId === focusedFile.id
+          ? hydratedPreviewState.bytes
+          : focusedFile.data;
     let active = true;
     const ref = focusedFile.sourceRef;
     const params =
@@ -190,8 +202,8 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
               tskOffset: ref.tskOffset,
               sectorSize: ref.sectorSize,
             }
-          : focusedFile.data.byteLength > 0
-            ? { buffer: focusedFile.data }
+          : vidData.byteLength > 0
+            ? { buffer: vidData }
             : null;
     if (!params) return;
 
@@ -206,31 +218,40 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     return () => {
       active = false;
     };
-  }, [desktop, focusedFile]);
+  }, [desktop, focusedFile, hydratedPreviewState]);
 
   useEffect(() => {
-    if (!showHex || !desktop || !focusedFile || focusedFile.data.length > 0) return;
+    if (!desktop || !focusedFile || focusedFile.data.length > 0) return;
     const ref = focusedFile.sourceRef;
     if (!ref?.devicePath) return;
+    const isTextPreviewExt = [
+      'pdf', 'txt', 'json', 'xml', 'svg', 'html', 'htm', 'eml',
+      'aepx', 'rpy', 'py', 'ini', 'sql', 'csv', 'rtf', 'md', 'log',
+    ].includes(focusedFile.extension.toLowerCase());
+    if (!showHex && !lightboxOpen && !isPreviewMedia && !isTextPreviewExt) return;
+    const wantLen = isPreviewMedia
+      ? Math.max(4096, Math.min(focusedFile.size || 65536, 4 * 1024 * 1024))
+      : Math.max(4096, Math.min(focusedFile.size || 65536, 65536));
     let active = true;
     desktop
       .readDiskBytes(
         ref.devicePath,
         ref.kind === 'native-file' ? 0 : ref.offset,
-        4096,
+        wantLen,
         ref.tskInode,
         ref.tskOffset,
         ref.sectorSize,
+        ref.runs,
       )
       .then((bytes) => {
         if (!active || bytes.length === 0) return;
-        setLoadedHexState({ fileId: focusedFile.id, bytes });
+        setHydratedPreviewState({ fileId: focusedFile.id, bytes });
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [showHex, desktop, focusedFile]);
+  }, [showHex, lightboxOpen, isPreviewMedia, desktop, focusedFile]);
 
   useEffect(() => {
     if (!lightboxOpen) return;
@@ -329,8 +350,8 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     const hexBytes =
       focusedFile.data.length > 0
         ? focusedFile.data
-        : loadedHexState?.fileId === focusedFile.id
-          ? loadedHexState.bytes
+        : hydratedPreviewState?.fileId === focusedFile.id
+          ? hydratedPreviewState.bytes
           : focusedFile.data;
 
     return (
@@ -455,7 +476,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
                     <span>Document Preview</span>
                   </div>
                   <pre className="text-[11px] font-mono text-slate-300 max-h-28 overflow-hidden whitespace-pre-wrap break-all">
-                    {new TextDecoder().decode(focusedFile.data.subarray(0, 320))}
+                    {new TextDecoder().decode(hexBytes.subarray(0, 320))}
                   </pre>
                 </div>
               ) : (
@@ -947,7 +968,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
                     </div>
                     <div className="max-h-[44vh] overflow-auto text-left">
                       <HexViewer
-                        bytes={focusedFile.data}
+                        bytes={hexBytes}
                         baseOffset={focusedFile.offset}
                         maxBytes={512}
                         title="Image Payload Hex"

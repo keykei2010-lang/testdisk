@@ -51,7 +51,9 @@ const activeScans = new Map();
 const WINDOWS_EPOCH_DIFF_MS = 11644473600000;
 const NTFS_BITMAP_MAX_BYTES = 128 * 1024 * 1024;
 const DEFAULT_MAX_MFT_RECORDS = 1000000;
-const DEFAULT_MAX_HUNT_RECORDS = 500000;
+const DEFAULT_MAX_HUNT_RECORDS = 2500000;
+const DEFAULT_MAX_HUNT_RECORDS_FULL = 10000000;
+const DEFAULT_LOST_PART_MIB_PROBES = 16384;
 
 const CRC32_TABLE_CJS = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
@@ -126,7 +128,7 @@ function runPowerShellJson(script) {
     execFile(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', script],
-      { windowsHide: true, maxBuffer: 1024 * 1024 },
+      { windowsHide: true, maxBuffer: 1024 * 1024, timeout: 15000 },
       (err, stdout) => {
         if (err || !stdout || !stdout.trim()) {
           resolve([]);
@@ -213,7 +215,10 @@ function walkFolderEntries(dirPath, outList, maxFiles = 5000, recycleMeta = null
   let entries;
   try {
     entries = fs.readdirSync(dirPath, { withFileTypes: true });
-  } catch {
+  } catch (err) {
+    if (stats && err?.code !== 'ENOENT') {
+      stats.skippedDirs = (stats.skippedDirs || 0) + 1;
+    }
     return;
   }
 
@@ -254,7 +259,77 @@ function walkFolderEntries(dirPath, outList, maxFiles = 5000, recycleMeta = null
           headerSample: info.sample,
         });
       } catch {
-        // skip unreadable/locked system files
+        if (stats) stats.skippedFiles = (stats.skippedFiles || 0) + 1;
+      }
+    }
+  }
+}
+
+async function walkFolderEntriesAsync(
+  dirPath,
+  outList,
+  maxFiles = 5000,
+  recycleMeta = null,
+  relPrefix = '',
+  stats = null,
+  yieldState = { ops: 0 },
+) {
+  if (outList.length >= maxFiles) {
+    if (stats) stats.truncated = true;
+    return;
+  }
+  let entries;
+  try {
+    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+  } catch (err) {
+    if (stats && err?.code !== 'ENOENT') {
+      stats.skippedDirs = (stats.skippedDirs || 0) + 1;
+    }
+    return;
+  }
+
+  for (const entry of entries) {
+    if (outList.length >= maxFiles) {
+      if (stats) stats.truncated = true;
+      break;
+    }
+    yieldState.ops = (yieldState.ops || 0) + 1;
+    if (yieldState.ops % 48 === 0) {
+      await new Promise((r) => setImmediate(r));
+    }
+    const full = path.join(dirPath, entry.name);
+    const childRel = relPrefix ? path.join(relPrefix, entry.name) : entry.name;
+    if (entry.isDirectory()) {
+      await walkFolderEntriesAsync(full, outList, maxFiles, recycleMeta, childRel, stats, yieldState);
+    } else if (entry.isFile()) {
+      try {
+        const info = readHeaderSample(full, 65536);
+        const ext = path.extname(entry.name).replace(/^\./, '').toLowerCase();
+        const isRecycledChild = Boolean(recycleMeta);
+        const origPath = isRecycledChild
+          ? path.join(recycleMeta.originalPath, childRel)
+          : relPrefix
+            ? path.join(relPrefix, entry.name)
+            : full;
+        outList.push({
+          id: `${isRecycledChild ? 'recycle' : 'folder'}-${full}`,
+          filename: entry.name,
+          originalPath: origPath,
+          relPath: childRel,
+          extensionHint: ext,
+          size: info.size,
+          modifiedAt: recycleMeta ? recycleMeta.deletedAtMs : info.mtimeMs,
+          sourceKind: isRecycledChild ? 'recycle-bin' : 'folder',
+          isDeleted: isRecycledChild,
+          scanPhase: 'quick',
+          offset: 0,
+          sector: 0,
+          devicePath: full,
+          discoveryCrc32: computeCrc32Cjs(info.sample, info.sample.length),
+          headerSample: info.sample,
+        });
+      } catch {
+        if (stats) stats.skippedFiles = (stats.skippedFiles || 0) + 1;
       }
     }
   }
@@ -269,7 +344,10 @@ function scanRecycleDir(recycleRoot, outList, maxFiles = 5000, preferredSid = nu
   let sidDirs;
   try {
     sidDirs = fs.readdirSync(recycleRoot, { withFileTypes: true });
-  } catch {
+  } catch (err) {
+    if (stats && err?.code !== 'ENOENT') {
+      stats.skippedDirs = (stats.skippedDirs || 0) + 1;
+    }
     return;
   }
 
@@ -288,7 +366,10 @@ function scanRecycleDir(recycleRoot, outList, maxFiles = 5000, preferredSid = nu
     let files;
     try {
       files = fs.readdirSync(sidPath, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      if (stats && err?.code !== 'ENOENT') {
+        stats.skippedDirs = (stats.skippedDirs || 0) + 1;
+      }
       continue;
     }
 
@@ -302,7 +383,7 @@ function scanRecycleDir(recycleRoot, outList, maxFiles = 5000, preferredSid = nu
             iMetaMap.set(f.name.slice(2).toLowerCase(), meta);
           }
         } catch {
-          // ignore unreadable $I
+          if (stats) stats.skippedFiles = (stats.skippedFiles || 0) + 1;
         }
       }
     }
@@ -318,7 +399,6 @@ function scanRecycleDir(recycleRoot, outList, maxFiles = 5000, preferredSid = nu
       const meta = iMetaMap.get(key) || null;
 
       if (f.isDirectory()) {
-        // WinDirStat ResolveRecyclePaths style: propagate parent $I path & timestamp to nested children
         walkFolderEntries(fullR, outList, maxFiles, meta, '', stats);
         continue;
       }
@@ -343,7 +423,105 @@ function scanRecycleDir(recycleRoot, outList, maxFiles = 5000, preferredSid = nu
           headerSample: info.sample,
         });
       } catch {
-        // skip locked $R
+        if (stats) stats.skippedFiles = (stats.skippedFiles || 0) + 1;
+      }
+    }
+  }
+}
+
+async function scanRecycleDirAsync(recycleRoot, outList, maxFiles = 5000, preferredSid = null, stats = null) {
+  if (!fs.existsSync(recycleRoot)) return;
+  if (outList.length >= maxFiles) {
+    if (stats) stats.truncated = true;
+    return;
+  }
+  let sidDirs;
+  try {
+    sidDirs = await fs.promises.readdir(recycleRoot, { withFileTypes: true });
+  } catch (err) {
+    if (stats && err?.code !== 'ENOENT') {
+      stats.skippedDirs = (stats.skippedDirs || 0) + 1;
+    }
+    return;
+  }
+
+  if (preferredSid) {
+    sidDirs.sort((a, b) => {
+      const aMatch = a.name.toUpperCase() === preferredSid.toUpperCase() ? 0 : 1;
+      const bMatch = b.name.toUpperCase() === preferredSid.toUpperCase() ? 0 : 1;
+      return aMatch - bMatch;
+    });
+  }
+
+  const yieldState = { ops: 0 };
+  for (const sid of sidDirs) {
+    if (!sid.isDirectory()) continue;
+    const sidPath = path.join(recycleRoot, sid.name);
+    let files;
+    try {
+      files = await fs.promises.readdir(sidPath, { withFileTypes: true });
+    } catch (err) {
+      if (stats && err?.code !== 'ENOENT') {
+        stats.skippedDirs = (stats.skippedDirs || 0) + 1;
+      }
+      continue;
+    }
+
+    const iMetaMap = new Map();
+    for (const f of files) {
+      if (f.isFile() && f.name.startsWith('$I')) {
+        yieldState.ops++;
+        if (yieldState.ops % 48 === 0) await new Promise((r) => setImmediate(r));
+        try {
+          const iBuf = await fs.promises.readFile(path.join(sidPath, f.name));
+          const meta = parseRecycleIFileBuffer(iBuf);
+          if (meta) {
+            iMetaMap.set(f.name.slice(2).toLowerCase(), meta);
+          }
+        } catch {
+          if (stats) stats.skippedFiles = (stats.skippedFiles || 0) + 1;
+        }
+      }
+    }
+
+    for (const f of files) {
+      if (!f.name.startsWith('$R')) continue;
+      if (outList.length >= maxFiles) {
+        if (stats) stats.truncated = true;
+        break;
+      }
+      yieldState.ops++;
+      if (yieldState.ops % 48 === 0) await new Promise((r) => setImmediate(r));
+      const fullR = path.join(sidPath, f.name);
+      const key = f.name.slice(2).toLowerCase();
+      const meta = iMetaMap.get(key) || null;
+
+      if (f.isDirectory()) {
+        await walkFolderEntriesAsync(fullR, outList, maxFiles, meta, '', stats, yieldState);
+        continue;
+      }
+      try {
+        const info = readHeaderSample(fullR, 65536);
+        const name = meta?.originalName || f.name;
+        const ext = path.extname(name).replace(/^\./, '').toLowerCase();
+        outList.push({
+          id: `recycle-${fullR}`,
+          filename: name,
+          originalPath: meta?.originalPath || fullR,
+          extensionHint: ext,
+          size: info.size,
+          modifiedAt: meta?.deletedAtMs || info.mtimeMs,
+          sourceKind: 'recycle-bin',
+          isDeleted: true,
+          scanPhase: 'quick',
+          offset: 0,
+          sector: 0,
+          devicePath: fullR,
+          discoveryCrc32: computeCrc32Cjs(info.sample, info.sample.length),
+          headerSample: info.sample,
+        });
+      } catch {
+        if (stats) stats.skippedFiles = (stats.skippedFiles || 0) + 1;
       }
     }
   }
@@ -523,30 +701,32 @@ function detectVolumesFromDisk(fd, limitBytes, sectorSizeHint) {
  * (LBA 34, 63, 64, ..., 65536), 64 KiB offsets up to 32 MiB, and sampled MiB boundaries up to maxScanBytes,
  * emitting explicit gap/cap warnings whenever stride sampling (> 1 MiB) or the GiB cap leaves gaps.
  */
-function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes = 256 * 1024 * 1024 * 1024) {
+function createLostPartitionFinder(fd, limitBytes, sectorSizeHint, maxScanBytes = 256 * 1024 * 1024 * 1024, maxMibProbes = DEFAULT_LOST_PART_MIB_PROBES) {
   const sectorSize = sectorSizeHint ? normalizeSectorSize(sectorSizeHint) : detectSectorSizeSync(fd);
   const cap = Math.min(limitBytes, maxScanBytes);
   const found = [];
   const warnings = [];
   const seenOffsets = new Set();
+  const adjacentProbes = [];
   const boot = Buffer.allocUnsafe(2048);
 
-  const clampAndValidateSize = (off, rawSizeBytes, label) => {
-    if (!Number.isFinite(rawSizeBytes) || rawSizeBytes <= 0 || rawSizeBytes > cap * 16) {
+  const clampAndValidateSize = (off, rawSizeBytes, label, boundBytes = cap) => {
+    if (!Number.isFinite(rawSizeBytes) || rawSizeBytes <= 0 || rawSizeBytes > boundBytes * 16) {
       return null;
     }
-    if (off + rawSizeBytes > cap) {
-      warnings.push(`${label} @ ${off} declares ${rawSizeBytes} B exceeding scan limit (${cap} B); clamped.`);
-      return Math.max(sectorSize, cap - off);
+    if (off + rawSizeBytes > boundBytes) {
+      warnings.push(`${label} @ ${off} declares ${rawSizeBytes} B exceeding scan limit (${boundBytes} B); clamped.`);
+      return Math.max(sectorSize, boundBytes - off);
     }
     return rawSizeBytes;
   };
 
-  const inspectCandidate = (off, originLabel) => {
-    if (seenOffsets.has(off) || off < 0 || off + 512 > cap) return;
+  const inspectCandidate = (off, originLabel, allowBeyondCap = false) => {
+    const bound = allowBeyondCap ? limitBytes : cap;
+    if (seenOffsets.has(off) || off < 0 || off + 512 > bound) return;
     let n = 0;
     try {
-      const readLen = off + 2048 <= cap ? 2048 : 512;
+      const readLen = off + 2048 <= bound ? 2048 : 512;
       n = readAlignedSync(fd, boot, 0, readLen, off, sectorSize);
     } catch {
       return;
@@ -554,16 +734,31 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
     if (n < 512) return;
 
     const lbaStart = Math.floor(off / sectorSize);
+    const pushFound = (item) => {
+      seenOffsets.add(off);
+      found.push(item);
+      if (item.sizeBytes >= sectorSize && adjacentProbes.length < 256) {
+        const endRaw = off + item.sizeBytes;
+        const endSec = Math.floor((endRaw + sectorSize - 1) / sectorSize) * sectorSize;
+        const endMib = Math.ceil(endRaw / (1024 * 1024)) * 1024 * 1024;
+        if (endSec > off && endSec + 512 <= bound && !seenOffsets.has(endSec)) {
+          adjacentProbes.push({ off: endSec, label: `After LBA ${lbaStart}` });
+        }
+        if (endMib > endSec && endMib + 512 <= bound && !seenOffsets.has(endMib)) {
+          adjacentProbes.push({ off: endMib, label: `MiB ${Math.floor(endMib / (1024 * 1024))}` });
+        }
+      }
+    };
+
     // Check ext2/ext3/ext4 superblock at +1024 (magic 0xEF53 at +1080)
     if (n >= 1152 && boot.readUInt16LE(1024 + 56) === 0xef53) {
       const logBlk = boot.readUInt32LE(1024 + 24);
       const blkSize = 1024 << Math.min(4, logBlk);
       const blocksCount = boot.readUInt32LE(1024 + 4);
-      const sizeBytes = clampAndValidateSize(off, blocksCount * blkSize, 'ext4');
+      const sizeBytes = clampAndValidateSize(off, blocksCount * blkSize, 'ext4', bound);
       if (sizeBytes) {
         const sectors = Math.max(1, Math.floor(sizeBytes / sectorSize));
-        seenOffsets.add(off);
-        found.push({
+        pushFound({
           id: `lost-ext4-${off}`,
           name: `ext4 Partition (${originLabel})`,
           typeCode: '0x83',
@@ -590,11 +785,10 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
       if (![512, 1024, 2048, 4096].includes(bps)) return;
       const totalSecs = Number(boot.readBigUInt64LE(40));
       if (!Number.isFinite(totalSecs) || totalSecs < 64) return;
-      const sizeBytes = clampAndValidateSize(off, totalSecs * bps, 'NTFS');
+      const sizeBytes = clampAndValidateSize(off, totalSecs * bps, 'NTFS', bound);
       if (!sizeBytes) return;
       const sectors = Math.max(1, Math.floor(sizeBytes / sectorSize));
-      seenOffsets.add(off);
-      found.push({
+      pushFound({
         id: `lost-ntfs-${off}`,
         name: `NTFS Partition (${originLabel})`,
         typeCode: '0x07',
@@ -613,11 +807,10 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
       const bps = 1 << Math.min(12, Math.max(9, boot[108] || 9));
       const volLen = Number(boot.readBigUInt64LE(72));
       if (!Number.isFinite(volLen) || volLen < 64) return;
-      const sizeBytes = clampAndValidateSize(off, volLen * bps, 'exFAT');
+      const sizeBytes = clampAndValidateSize(off, volLen * bps, 'exFAT', bound);
       if (!sizeBytes) return;
       const sectors = Math.max(1, Math.floor(sizeBytes / sectorSize));
-      seenOffsets.add(off);
-      found.push({
+      pushFound({
         id: `lost-exfat-${off}`,
         name: `exFAT Partition (${originLabel})`,
         typeCode: '0x07',
@@ -633,10 +826,9 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
         status: 'Deleted / Lost',
       });
     } else if (oem === '-FVE-FS-') {
-      const sizeBytes = Math.max(sectorSize, cap - off);
+      const sizeBytes = Math.max(sectorSize, bound - off);
       const sectors = Math.max(1, Math.floor(sizeBytes / sectorSize));
-      seenOffsets.add(off);
-      found.push({
+      pushFound({
         id: `lost-fve-${off}`,
         name: `BitLocker Volume (${originLabel})`,
         typeCode: '0x07',
@@ -661,11 +853,10 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
       const sig16 = boot.toString('ascii', 54, 62).trim();
       if ([512, 1024, 2048, 4096].includes(bps) && spc > 0 && (spc & (spc - 1)) === 0) {
         if (fatSz16 === 0 && sig32.startsWith('FAT32') && total32 > 64) {
-          const sizeBytes = clampAndValidateSize(off, total32 * bps, 'FAT32');
+          const sizeBytes = clampAndValidateSize(off, total32 * bps, 'FAT32', bound);
           if (!sizeBytes) return;
           const sectors = Math.max(1, Math.floor(sizeBytes / sectorSize));
-          seenOffsets.add(off);
-          found.push({
+          pushFound({
             id: `lost-fat32-${off}`,
             name: `FAT32 Partition (${originLabel})`,
             typeCode: '0x0C',
@@ -682,12 +873,11 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
           });
         } else if (fatSz16 > 0 && /^FAT(12|16)?$/i.test(sig16) && (total16 || total32) > 32) {
           const secs16 = total16 > 0 ? total16 : total32;
-          const sizeBytes = clampAndValidateSize(off, secs16 * bps, sig16 || 'FAT16');
+          const sizeBytes = clampAndValidateSize(off, secs16 * bps, sig16 || 'FAT16', bound);
           if (!sizeBytes) return;
           const sectors = Math.max(1, Math.floor(sizeBytes / sectorSize));
           const labelFs = sig16.toUpperCase() === 'FAT12' ? 'FAT12' : 'FAT16';
-          seenOffsets.add(off);
-          found.push({
+          pushFound({
             id: `lost-fat16-${off}`,
             name: `${labelFs} Partition (${originLabel})`,
             typeCode: labelFs === 'FAT12' ? '0x01' : '0x06',
@@ -707,10 +897,58 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
     }
   };
 
-  // Seed already known MBR/GPT table partitions
+  const probeBackupGptHeader = () => {
+    if (limitBytes < sectorSize * 4) return;
+    const hdrBuf = Buffer.allocUnsafe(512);
+    const tryUnits = sectorSize === 512 ? [512] : [sectorSize, 512];
+    for (const unit of tryUnits) {
+      const hdrOff = limitBytes - unit;
+      if (hdrOff < sectorSize * 2) continue;
+      try {
+        if (readAlignedSync(fd, hdrBuf, 0, 512, hdrOff, sectorSize) < 512) continue;
+      } catch {
+        continue;
+      }
+      if (hdrBuf.toString('ascii', 0, 8) !== 'EFI PART') continue;
+      const partLbaLo = hdrBuf.readUInt32LE(72);
+      const partLbaHi = hdrBuf.readUInt32LE(76);
+      const numEntries = Math.min(128, hdrBuf.readUInt32LE(80));
+      const entrySize = hdrBuf.readUInt32LE(84) || 128;
+      const tableOff = (partLbaHi * 4294967296 + partLbaLo) * unit;
+      const tableBytes = numEntries * entrySize;
+      if (tableOff > 0 && tableBytes > 0 && tableOff + tableBytes <= limitBytes) {
+        try {
+          const tbl = Buffer.allocUnsafe(tableBytes);
+          if (readAlignedSync(fd, tbl, 0, tableBytes, tableOff, sectorSize) === tableBytes) {
+            for (let i = 0; i < numEntries; i++) {
+              const eOff = i * entrySize;
+              let nonZero = false;
+              for (let j = 0; j < 16; j++) {
+                if (tbl[eOff + j] !== 0) {
+                  nonZero = true;
+                  break;
+                }
+              }
+              if (!nonZero) continue;
+              const sLba = tbl.readUInt32LE(eOff + 32) + tbl.readUInt32LE(eOff + 36) * 4294967296;
+              if (sLba > 0) {
+                inspectCandidate(sLba * unit, 'Backup GPT', true);
+              }
+            }
+          }
+        } catch {
+          // ignore unreadable backup GPT table
+        }
+      }
+      break;
+    }
+  };
+
+  // Seed already known MBR/GPT table partitions + Backup GPT header (recovers multi-TB GPT partitions even when MBR/LBA1 are wiped)
   for (const v of detectVolumesFromDisk(fd, cap, sectorSize)) {
     inspectCandidate(v.volStart, v.volStart === 0 ? 'Volume Root' : 'Partition Table');
   }
+  probeBackupGptHeader();
 
   // Probe well-known alignment LBAs across 512B and native sector sizes (LBA 34 GPT, 63, 128, 2048, etc.)
   const commonLbas = [34, 63, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
@@ -720,21 +958,54 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
     }
   }
 
+  return {
+    sectorSize,
+    cap,
+    found,
+    warnings,
+    adjacentProbes,
+    inspectCandidate,
+    maxMibProbes: Math.max(2048, Number(maxMibProbes) || DEFAULT_LOST_PART_MIB_PROBES),
+    finalize(strideMib) {
+      while (adjacentProbes.length > 0) {
+        const next = adjacentProbes.shift();
+        inspectCandidate(next.off, next.label);
+      }
+      if (limitBytes > maxScanBytes) {
+        const capGib = (maxScanBytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, '');
+        const totalGib = (limitBytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, '');
+        const coveredPct = ((cap / limitBytes) * 100).toFixed(1);
+        warnings.push(
+          `Lost-partition search stopped at ${capGib} GiB (${coveredPct}% of ${totalGib} GiB drive). Partitions starting beyond ${capGib} GiB (outside Backup GPT) were not probed.`,
+        );
+      }
+      Object.defineProperties(found, {
+        warnings: { value: warnings, enumerable: false },
+        sectorSize: { value: sectorSize, enumerable: false },
+        strideMib: { value: strideMib, enumerable: false },
+        capBytes: { value: cap, enumerable: false },
+      });
+      return found;
+    },
+  };
+}
+
+function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes = 256 * 1024 * 1024 * 1024, options = {}) {
+  const ctx = createLostPartitionFinder(fd, limitBytes, sectorSizeHint, maxScanBytes, options.maxMibProbes);
+  const { cap, sectorSize, warnings, inspectCandidate, maxMibProbes } = ctx;
   let strideMib = 1;
   if (cap <= 32 * 1024 * 1024) {
-    // Full sector-granularity scan on small images/partitions (<= 32 MiB) so arbitrary LBAs are never missed
     for (let off = sectorSize; off + 512 <= cap; off += sectorSize) {
       inspectCandidate(off, `LBA ${Math.floor(off / sectorSize)}`);
     }
   } else {
-    // Probe 64 KiB alignments up to 32 MiB and MiB-boundary positions up to cap
     const step64k = 65536;
     for (let off = step64k; off < Math.min(cap, 32 * 1024 * 1024); off += step64k) {
       inspectCandidate(off, `LBA ${Math.floor(off / sectorSize)}`);
     }
     const mib = 1024 * 1024;
     const totalMibs = Math.floor(cap / mib);
-    strideMib = totalMibs <= 2048 ? 1 : Math.max(1, Math.floor(totalMibs / 2048));
+    strideMib = totalMibs <= maxMibProbes ? 1 : Math.max(2, Math.ceil(totalMibs / maxMibProbes));
     let probedMibs = 0;
     for (let m = 1; m <= totalMibs; m += strideMib) {
       probedMibs++;
@@ -742,28 +1013,51 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
     }
     if (strideMib > 1) {
       const mibPct = totalMibs > 0 ? ((probedMibs / totalMibs) * 100).toFixed(2) : '0';
+      const totalDriveMibs = Math.max(totalMibs, Math.floor(limitBytes / mib));
+      const wholeDrivePct = totalDriveMibs > 0 ? ((probedMibs / totalDriveMibs) * 100).toFixed(2) : mibPct;
       warnings.push(
-        `Lost-partition search sampled every ${strideMib} MiB above 32 MiB (${probedMibs.toLocaleString()} of ${totalMibs.toLocaleString()} MiB boundaries, ${mibPct}% of MiB offsets); unaligned or between-stride lost partitions beyond 32 MiB may not be detected.`,
+        `Lost-partition search sampled every ${strideMib} MiB above 32 MiB (${probedMibs.toLocaleString()} of ${totalMibs.toLocaleString()} MiB boundaries in searched range, ${mibPct}%; ${wholeDrivePct}% of whole-drive MiB offsets); unaligned or between-stride lost partitions beyond 32 MiB may not be detected.`,
       );
     }
   }
+  return ctx.finalize(strideMib);
+}
 
-  if (limitBytes > maxScanBytes) {
-    const capGib = (maxScanBytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, '');
-    const totalGib = (limitBytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, '');
-    const coveredPct = ((cap / limitBytes) * 100).toFixed(1);
-    warnings.push(
-      `Lost-partition search stopped at ${capGib} GiB (${coveredPct}% of ${totalGib} GiB drive). Partitions starting beyond ${capGib} GiB were not probed.`,
-    );
+async function scanLostPartitionsFromFdAsync(fd, limitBytes, sectorSizeHint, maxScanBytes = 256 * 1024 * 1024 * 1024, options = {}) {
+  const ctx = createLostPartitionFinder(fd, limitBytes, sectorSizeHint, maxScanBytes, options.maxMibProbes);
+  const { cap, sectorSize, warnings, inspectCandidate, maxMibProbes } = ctx;
+  let strideMib = 1;
+  let probeOps = 0;
+  if (cap <= 32 * 1024 * 1024) {
+    for (let off = sectorSize; off + 512 <= cap; off += sectorSize) {
+      inspectCandidate(off, `LBA ${Math.floor(off / sectorSize)}`);
+      probeOps++;
+      if (probeOps % 512 === 0) await new Promise((r) => setImmediate(r));
+    }
+  } else {
+    const step64k = 65536;
+    for (let off = step64k; off < Math.min(cap, 32 * 1024 * 1024); off += step64k) {
+      inspectCandidate(off, `LBA ${Math.floor(off / sectorSize)}`);
+    }
+    const mib = 1024 * 1024;
+    const totalMibs = Math.floor(cap / mib);
+    strideMib = totalMibs <= maxMibProbes ? 1 : Math.max(2, Math.ceil(totalMibs / maxMibProbes));
+    let probedMibs = 0;
+    for (let m = 1; m <= totalMibs; m += strideMib) {
+      probedMibs++;
+      inspectCandidate(m * mib, `MiB ${m}`);
+      if (probedMibs % 512 === 0) await new Promise((r) => setImmediate(r));
+    }
+    if (strideMib > 1) {
+      const mibPct = totalMibs > 0 ? ((probedMibs / totalMibs) * 100).toFixed(2) : '0';
+      const totalDriveMibs = Math.max(totalMibs, Math.floor(limitBytes / mib));
+      const wholeDrivePct = totalDriveMibs > 0 ? ((probedMibs / totalDriveMibs) * 100).toFixed(2) : mibPct;
+      warnings.push(
+        `Lost-partition search sampled every ${strideMib} MiB above 32 MiB (${probedMibs.toLocaleString()} of ${totalMibs.toLocaleString()} MiB boundaries in searched range, ${mibPct}%; ${wholeDrivePct}% of whole-drive MiB offsets); unaligned or between-stride lost partitions beyond 32 MiB may not be detected.`,
+      );
+    }
   }
-
-  Object.defineProperties(found, {
-    warnings: { value: warnings, enumerable: false },
-    sectorSize: { value: sectorSize, enumerable: false },
-    strideMib: { value: strideMib, enumerable: false },
-    capBytes: { value: cap, enumerable: false },
-  });
-  return found;
+  return ctx.finalize(strideMib);
 }
 
 function dosDateTimeToMs(dateVal, timeVal) {
@@ -790,7 +1084,8 @@ function extractLfnCharsCjs(entry) {
 }
 
 // Stream FAT32 directory clusters via sector-aligned reads to recover deleted + existing LFN files
-function scanFat32VolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting = false, maxEntries = 25000) {
+function scanFat32VolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting = false, maxEntries = 25000, options = {}) {
+  const skipHeaderSample = Boolean(options && options.skipHeaderSample);
   const out = [];
   const warnings = [];
   Object.defineProperties(out, {
@@ -953,13 +1248,16 @@ function scanFat32VolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting 
         }
         if (extents.length === 0) continue;
 
-        const sLen = Math.min(65536, extents[0].length);
-        const hBuf = Buffer.allocUnsafe(sLen);
         let hRead = 0;
-        try {
-          hRead = readAlignedSync(fd, hBuf, 0, sLen, extents[0].offset, sectorSize);
-        } catch {
-          hRead = 0;
+        let hBuf = null;
+        if (!skipHeaderSample) {
+          const sLen = Math.min(65536, extents[0].length);
+          hBuf = Buffer.allocUnsafe(sLen);
+          try {
+            hRead = readAlignedSync(fd, hBuf, 0, sLen, extents[0].offset, sectorSize);
+          } catch {
+            hRead = 0;
+          }
         }
 
         out.push({
@@ -975,13 +1273,15 @@ function scanFat32VolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting 
           scanPhase: 'quick',
           offset: extents[0].offset,
           sector: Math.floor(extents[0].offset / sectorSize),
+          sectorSize,
           devicePath,
           runs: extents,
           mftResident: false,
           mftOverwritten: isDeleted ? overwritten : false,
           mftBitmapIntact: isDeleted ? !overwritten : true,
-          discoveryCrc32: computeCrc32Cjs(hBuf, hRead),
-          headerSample: new Uint8Array(hBuf.buffer, hBuf.byteOffset, hRead),
+          needsHeaderSample: skipHeaderSample,
+          discoveryCrc32: skipHeaderSample || hRead <= 0 ? 0 : computeCrc32Cjs(hBuf, hRead),
+          headerSample: skipHeaderSample || hRead <= 0 ? new Uint8Array(0) : new Uint8Array(hBuf.buffer, hBuf.byteOffset, hRead),
         });
       }
 
@@ -1008,7 +1308,8 @@ function scanFat32VolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting 
 }
 
 // Stream exFAT directory clusters via sector-aligned reads to recover deleted 0x05 + existing 0x85 entries
-function scanExfatVolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting = false, maxEntries = 25000) {
+function scanExfatVolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting = false, maxEntries = 25000, options = {}) {
+  const skipHeaderSample = Boolean(options && options.skipHeaderSample);
   const out = [];
   const warnings = [];
   Object.defineProperties(out, {
@@ -1214,13 +1515,16 @@ function scanExfatVolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting 
         }
         if (extents.length === 0) continue;
 
-        const sLen = Math.min(65536, extents[0].length);
-        const hBuf = Buffer.allocUnsafe(sLen);
         let hRead = 0;
-        try {
-          hRead = readAlignedSync(fd, hBuf, 0, sLen, extents[0].offset, sectorSize);
-        } catch {
-          hRead = 0;
+        let hBuf = null;
+        if (!skipHeaderSample) {
+          const sLen = Math.min(65536, extents[0].length);
+          hBuf = Buffer.allocUnsafe(sLen);
+          try {
+            hRead = readAlignedSync(fd, hBuf, 0, sLen, extents[0].offset, sectorSize);
+          } catch {
+            hRead = 0;
+          }
         }
 
         out.push({
@@ -1236,13 +1540,15 @@ function scanExfatVolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting 
           scanPhase: 'quick',
           offset: extents[0].offset,
           sector: Math.floor(extents[0].offset / sectorSize),
+          sectorSize,
           devicePath,
           runs: extents,
           mftResident: false,
           mftOverwritten: isDeleted ? overwritten : false,
           mftBitmapIntact: isDeleted ? (overwritten ? false : allChecked ? true : undefined) : true,
-          discoveryCrc32: computeCrc32Cjs(hBuf, hRead),
-          headerSample: new Uint8Array(hBuf.buffer, hBuf.byteOffset, hRead),
+          needsHeaderSample: skipHeaderSample,
+          discoveryCrc32: skipHeaderSample || hRead <= 0 ? 0 : computeCrc32Cjs(hBuf, hRead),
+          headerSample: skipHeaderSample || hRead <= 0 ? new Uint8Array(0) : new Uint8Array(hBuf.buffer, hBuf.byteOffset, hRead),
         });
       }
 
@@ -1828,19 +2134,24 @@ function parseMftRecordBuffer(
   if (!firstRealExtent) return null;
 
   const sampleTargetLen = Math.min(65536, fileSize || firstRealExtent.length);
-  const hdrBuf = Buffer.alloc(sampleTargetLen);
+  const isRecycleIStub = Boolean(mftContext?.keepRecycleIStubHeaders && /^\$I[A-Za-z0-9]{4,}/i.test(filename));
+  const deferHeaderRead = Boolean(mftContext?.skipHeaderSample && !isRecycleIStub);
   let hdrCursor = 0;
-  for (const extRun of extents) {
-    if (hdrCursor >= sampleTargetLen) break;
-    const take = Math.min(extRun.length, sampleTargetLen - hdrCursor);
-    if (extRun.offset >= 0) {
-      try {
-        readAlignedSync(fd, hdrBuf, hdrCursor, take, extRun.offset, sectorSize);
-      } catch {
-        // leave zero-filled tail in sample on unreadable sector
+  let hdrBuf = null;
+  if (!deferHeaderRead) {
+    hdrBuf = Buffer.alloc(sampleTargetLen);
+    for (const extRun of extents) {
+      if (hdrCursor >= sampleTargetLen) break;
+      const take = Math.min(extRun.length, sampleTargetLen - hdrCursor);
+      if (extRun.offset >= 0) {
+        try {
+          readAlignedSync(fd, hdrBuf, hdrCursor, take, extRun.offset, sectorSize);
+        } catch {
+          // leave zero-filled tail in sample on unreadable sector
+        }
       }
+      hdrCursor += take;
     }
-    hdrCursor += take;
   }
 
   if (runsDiscontinuous) detailTags.push('Incomplete/discontinuous $ATTRIBUTE_LIST VCN chain');
@@ -1868,16 +2179,51 @@ function parseMftRecordBuffer(
       scanPhase: 'quick',
       offset: firstRealExtent.offset,
       sector: Math.floor(absOffset / sectorSize),
+      sectorSize,
       devicePath: '',
       runs: extents,
       mftResident: false,
       ntfsCompressed,
       ntfsEncrypted,
+      needsHeaderSample: deferHeaderRead,
       details: detailTags.length > 0 ? detailTags.join(' · ') : undefined,
-      discoveryCrc32: computeCrc32Cjs(hdrBuf, hdrCursor),
-      headerSample: new Uint8Array(hdrBuf.buffer, hdrBuf.byteOffset, hdrCursor),
+      discoveryCrc32: deferHeaderRead ? 0 : computeCrc32Cjs(hdrBuf, hdrCursor),
+      headerSample: deferHeaderRead ? new Uint8Array(0) : new Uint8Array(hdrBuf.buffer, hdrBuf.byteOffset, hdrCursor),
     },
   };
+}
+
+function hydrateEntryHeaderSamplesSync(fd, entries, limitBytes, sectorSize = 512) {
+  if (!Array.isArray(entries) || entries.length === 0) return;
+  for (const entry of entries) {
+    if (!entry || !entry.needsHeaderSample) continue;
+    delete entry.needsHeaderSample;
+    if (entry.mftResident || !entry.size) continue;
+    const effSec = entry.sectorSize || sectorSize || 512;
+    const sampleTargetLen = Math.min(65536, entry.size || 65536);
+    if (sampleTargetLen <= 0) continue;
+    const hdrBuf = Buffer.alloc(sampleTargetLen);
+    let hdrCursor = 0;
+    const extents = Array.isArray(entry.runs) && entry.runs.length > 0
+      ? entry.runs
+      : entry.offset > 0
+        ? [{ offset: entry.offset, length: Math.min(entry.size, limitBytes - entry.offset) }]
+        : [];
+    for (const extRun of extents) {
+      if (hdrCursor >= sampleTargetLen) break;
+      const take = Math.min(extRun.length, sampleTargetLen - hdrCursor);
+      if (extRun.offset >= 0 && extRun.offset + take <= limitBytes) {
+        try {
+          readAlignedSync(fd, hdrBuf, hdrCursor, take, extRun.offset, effSec);
+        } catch {
+          // leave zero-filled tail on unreadable sector
+        }
+      }
+      hdrCursor += take;
+    }
+    entry.discoveryCrc32 = hdrCursor > 0 ? computeCrc32Cjs(hdrBuf, hdrCursor) : 0;
+    entry.headerSample = new Uint8Array(hdrBuf.buffer, hdrBuf.byteOffset, hdrCursor);
+  }
 }
 
 function readNtfsBootAndMftLayout(fd, part, limitBytes) {
@@ -2016,7 +2362,7 @@ function loadNtfsBitmapsOnly(fd, ntfsParts, limitBytes) {
 }
 
 // Fast Contiguous NTFS $MFT + $UsnJrnl:$J Streamer (resilient to bad sectors, supports dynamic geometry & extension records)
-function scanNtfsMftContiguous(fd, devicePath, ntfsParts, limitBytes, includeExisting = false, maxRecords = DEFAULT_MAX_MFT_RECORDS) {
+function scanNtfsMftContiguous(fd, devicePath, ntfsParts, limitBytes, includeExisting = false, maxRecords = DEFAULT_MAX_MFT_RECORDS, options = {}) {
   const candidates = [];
   const dirMap = new Map();
   const bitmapByVol = new Map();
@@ -2033,6 +2379,11 @@ function scanNtfsMftContiguous(fd, devicePath, ntfsParts, limitBytes, includeExi
       continue;
     }
     const { mftRuns, mftRecSize, sectorSize } = layout;
+    const parseCtx = {
+      ...layout,
+      skipHeaderSample: Boolean(options.skipHeaderSample),
+      keepRecycleIStubHeaders: Boolean(options.keepRecycleIStubHeaders),
+    };
     const chunkSize = 4 * 1024 * 1024;
     const chunkBuf = Buffer.allocUnsafe(chunkSize);
 
@@ -2061,13 +2412,13 @@ function scanNtfsMftContiguous(fd, devicePath, ntfsParts, limitBytes, includeExi
           const mftRes = parseMftRecordBuffer(
             chunkBuf.subarray(off, off + mftRecSize),
             runByteStart + off,
-            ntfsParts,
+            [part],
             fd,
             limitBytes,
             dirMap,
             bitmapByVol,
             includeExisting,
-            layout,
+            parseCtx,
           );
           if (mftRes?.bitmapWarning) {
             warnings.push(mftRes.bitmapWarning);
@@ -2075,6 +2426,12 @@ function scanNtfsMftContiguous(fd, devicePath, ntfsParts, limitBytes, includeExi
             usnSources.push(mftRes);
           } else if (mftRes?.entry) {
             mftRes.entry.devicePath = devicePath;
+            if (part.isLostPartition) {
+              mftRes.entry.isLostPartition = true;
+              mftRes.entry.partitionName = part.overlapsListedVolume
+                ? 'Overlapping Lost Partition (NTFS)'
+                : 'Lost Partition (NTFS)';
+            }
             candidates.push(mftRes);
             entries.push(mftRes.entry);
           }
@@ -2100,13 +2457,13 @@ function scanNtfsMftContiguous(fd, devicePath, ntfsParts, limitBytes, includeExi
     if (c?.entry) entries.push(c.entry);
   }
 
-  // Parse recent $UsnJrnl:$J deleted entries
+  // Parse recent $UsnJrnl:$J deleted entries (filter sparse runs before tail slice)
+  const usnTailCount = Math.max(1, Number(options.usnTailRuns) || 4);
   for (const src of usnSources) {
     const part = src.usnVol;
     const secSize = part.sectorSize || 512;
-    const tailRuns = src.usnRuns.slice(-4);
+    const tailRuns = src.usnRuns.filter((r) => r.lcn >= 0).slice(-usnTailCount);
     for (const r of tailRuns) {
-      if (r.lcn < 0) continue;
       const off = part.volStart + r.lcn * part.clusterBytes;
       const len = Math.min(4 * 1024 * 1024, r.clusterCount * part.clusterBytes, limitBytes - off);
       if (len < 128) continue;
@@ -2116,6 +2473,12 @@ function scanNtfsMftContiguous(fd, devicePath, ntfsParts, limitBytes, includeExi
         const usnEntries = parseUsnJournalBufferCjs(uBuf.subarray(0, n), dirMap, part.volStart, 400);
         for (const u of usnEntries) {
           u.devicePath = devicePath;
+          if (part.isLostPartition) {
+            u.isLostPartition = true;
+            u.partitionName = part.overlapsListedVolume
+              ? 'Overlapping Lost Partition (NTFS)'
+              : 'Lost Partition (NTFS)';
+          }
           entries.push(u);
         }
       } catch {
@@ -2128,8 +2491,8 @@ function scanNtfsMftContiguous(fd, devicePath, ntfsParts, limitBytes, includeExi
 }
 
 /**
- * Async yielding variant of `scanNtfsMftContiguous` used by IPC Quick Scan so pause & cancel
- * respond cleanly between MFT chunks without freezing Electron's main thread.
+ * Async yielding variant of `scanNtfsMftContiguous` used by IPC Quick Scan and location hunts
+ * so pause, cancel, and Electron UI events remain responsive without freezing the main thread.
  */
 async function scanNtfsMftContiguousAsync(
   fd,
@@ -2139,6 +2502,7 @@ async function scanNtfsMftContiguousAsync(
   includeExisting = false,
   maxRecords = DEFAULT_MAX_MFT_RECORDS,
   scanState = null,
+  options = {},
 ) {
   const candidates = [];
   const dirMap = new Map();
@@ -2165,6 +2529,11 @@ async function scanNtfsMftContiguousAsync(
       continue;
     }
     const { mftRuns, mftRecSize, sectorSize } = layout;
+    const parseCtx = {
+      ...layout,
+      skipHeaderSample: Boolean(options.skipHeaderSample),
+      keepRecycleIStubHeaders: Boolean(options.keepRecycleIStubHeaders),
+    };
     const chunkSize = 4 * 1024 * 1024;
     const chunkBuf = Buffer.allocUnsafe(chunkSize);
 
@@ -2192,16 +2561,20 @@ async function scanNtfsMftContiguousAsync(
 
         for (let off = 0; off + mftRecSize <= n && recordCount < maxRecords; off += mftRecSize) {
           recordCount++;
+          if (recordCount % 512 === 0) {
+            await new Promise((r) => setImmediate(r));
+            if (await waitIfPausedOrCancelled()) break;
+          }
           const mftRes = parseMftRecordBuffer(
             chunkBuf.subarray(off, off + mftRecSize),
             runByteStart + off,
-            ntfsParts,
+            [part],
             fd,
             limitBytes,
             dirMap,
             bitmapByVol,
             includeExisting,
-            layout,
+            parseCtx,
           );
           if (mftRes?.bitmapWarning) {
             warnings.push(mftRes.bitmapWarning);
@@ -2209,13 +2582,19 @@ async function scanNtfsMftContiguousAsync(
             usnSources.push(mftRes);
           } else if (mftRes?.entry) {
             mftRes.entry.devicePath = devicePath;
+            if (part.isLostPartition) {
+              mftRes.entry.isLostPartition = true;
+              mftRes.entry.partitionName = part.overlapsListedVolume
+                ? 'Overlapping Lost Partition (NTFS)'
+                : 'Lost Partition (NTFS)';
+            }
             candidates.push(mftRes);
             entries.push(mftRes.entry);
           }
         }
         runByteStart += n;
         remBytes -= n;
-        await new Promise((r) => setTimeout(r, 0));
+        await new Promise((r) => setImmediate(r));
       }
     }
   }
@@ -2235,14 +2614,14 @@ async function scanNtfsMftContiguousAsync(
     if (c?.entry) entries.push(c.entry);
   }
 
+  const usnTailCount = Math.max(1, Number(options.usnTailRuns) || 4);
   if (!scanState?.cancelled) {
     for (const src of usnSources) {
       if (await waitIfPausedOrCancelled()) break;
       const part = src.usnVol;
       const secSize = part.sectorSize || 512;
-      const tailRuns = src.usnRuns.slice(-4);
+      const tailRuns = src.usnRuns.filter((r) => r.lcn >= 0).slice(-usnTailCount);
       for (const r of tailRuns) {
-        if (r.lcn < 0) continue;
         const off = part.volStart + r.lcn * part.clusterBytes;
         const len = Math.min(4 * 1024 * 1024, r.clusterCount * part.clusterBytes, limitBytes - off);
         if (len < 128) continue;
@@ -2252,11 +2631,18 @@ async function scanNtfsMftContiguousAsync(
           const usnEntries = parseUsnJournalBufferCjs(uBuf.subarray(0, n), dirMap, part.volStart, 400);
           for (const u of usnEntries) {
             u.devicePath = devicePath;
+            if (part.isLostPartition) {
+              u.isLostPartition = true;
+              u.partitionName = part.overlapsListedVolume
+                ? 'Overlapping Lost Partition (NTFS)'
+                : 'Lost Partition (NTFS)';
+            }
             entries.push(u);
           }
         } catch {
           // skip unreadable USN slice
         }
+        await new Promise((r) => setImmediate(r));
       }
     }
   }
@@ -2357,7 +2743,7 @@ async function getVolLetterByGuidMap() {
 
 async function scanVssSnapshotsForPrefix(relPrefix, existingPathsSet, outList, maxFiles = 1500, options = {}) {
   const plat = options.platform || process.platform;
-  if (plat !== 'win32' || outList.length >= maxFiles) return;
+  if (plat !== 'win32' || maxFiles <= 0) return;
   const runPsFn = options.runPowerShellJsonFn || runPowerShellJson;
   const warnings = Array.isArray(options.warnings) ? options.warnings : [];
   const shadows = await runPsFn(
@@ -2371,34 +2757,58 @@ async function scanVssSnapshotsForPrefix(relPrefix, existingPathsSet, outList, m
     volLetterByGuid = await getVolLetterByGuidMap();
   }
 
-  // Scope VSS snapshots to the requested volume BEFORE sorting by InstallDate (#9)
-  const scopedShadows = targetDriveLetter
-    ? shadows.filter((sh) => {
-        const volKey = String(sh?.VolumeName || '').replace(/\\+$/, '').toLowerCase();
-        const mapped = volLetterByGuid.get(volKey);
-        return mapped && mapped.toUpperCase() === targetDriveLetter;
-      })
-    : shadows;
+  const maxSnapsPerVol = Math.max(1, Number(options.maxSnapshotsPerVolume) || 3);
+  const recentShadows = [];
 
-  if (scopedShadows.length > 3) {
-    warnings.push(
-      `Shadow Copy lookup inspected the newest 3 of ${scopedShadows.length} Volume Shadow Copies; older snapshots were omitted.`,
+  if (targetDriveLetter) {
+    const scopedShadows = shadows.filter((sh) => {
+      const volKey = String(sh?.VolumeName || '').replace(/\\+$/, '').toLowerCase();
+      const mapped = volLetterByGuid.get(volKey);
+      return mapped && mapped.toUpperCase() === targetDriveLetter;
+    });
+    if (scopedShadows.length > maxSnapsPerVol) {
+      warnings.push(
+        `Shadow Copy lookup inspected the newest ${maxSnapsPerVol} of ${scopedShadows.length} Volume Shadow Copies on ${targetDriveLetter}; older snapshots were omitted.`,
+      );
+    }
+    recentShadows.push(
+      ...[...scopedShadows]
+        .sort((a, b) => String(a?.InstallDate || '').localeCompare(String(b?.InstallDate || '')))
+        .slice(-maxSnapsPerVol)
+        .reverse(),
     );
+  } else {
+    // Recycle Bin across all volumes: take the newest N snapshots PER volume instead of globally
+    const byVol = new Map();
+    for (const sh of shadows) {
+      const volKey = String(sh?.VolumeName || '').replace(/\\+$/, '').toLowerCase() || '__default__';
+      if (!byVol.has(volKey)) byVol.set(volKey, []);
+      byVol.get(volKey).push(sh);
+    }
+    for (const [volKey, group] of byVol.entries()) {
+      const volLabel = volLetterByGuid.get(volKey) || volKey;
+      if (group.length > maxSnapsPerVol) {
+        warnings.push(
+          `Shadow Copy lookup on ${volLabel} inspected the newest ${maxSnapsPerVol} of ${group.length} Volume Shadow Copies; older snapshots were omitted.`,
+        );
+      }
+      recentShadows.push(
+        ...[...group]
+          .sort((a, b) => String(a?.InstallDate || '').localeCompare(String(b?.InstallDate || '')))
+          .slice(-maxSnapsPerVol)
+          .reverse(),
+      );
+    }
   }
 
-  // Sort oldest -> newest, then take newest 3 and inspect newest-first
-  const recentShadows = [...scopedShadows]
-    .sort((a, b) => String(a?.InstallDate || '').localeCompare(String(b?.InstallDate || '')))
-    .slice(-3)
-    .reverse();
-
-  const walkFn = options.walkFolderEntriesFn || walkFolderEntries;
-  const recycleFn = options.scanRecycleDirFn || scanRecycleDir;
+  const walkFn = options.walkFolderEntriesFn || walkFolderEntriesAsync;
+  const recycleFn = options.scanRecycleDirFn || scanRecycleDirAsync;
+  let vssAdded = 0;
   let hitVssTotalCap = false;
 
   for (const sh of recentShadows) {
     if (!sh?.DeviceObject) continue;
-    if (outList.length >= maxFiles) {
+    if (vssAdded >= maxFiles) {
       hitVssTotalCap = true;
       break;
     }
@@ -2407,12 +2817,12 @@ async function scanVssSnapshotsForPrefix(relPrefix, existingPathsSet, outList, m
     const volKey = String(sh.VolumeName || '').replace(/\\+$/, '').toLowerCase();
     const resolvedLetter = volLetterByGuid.get(volKey) || options.driveLetter || '';
     const temp = [];
-    const perSnapStats = { truncated: false };
-    const perSnapLimit = Math.min(options.isRecycleBin ? 800 : 600, maxFiles - outList.length);
+    const perSnapStats = { truncated: false, skippedDirs: 0, skippedFiles: 0 };
+    const perSnapLimit = Math.min(options.isRecycleBin ? 1200 : 1000, maxFiles - vssAdded);
     if (options.isRecycleBin) {
-      recycleFn(targetDir, temp, perSnapLimit, options.preferredSid || null, perSnapStats);
+      await recycleFn(targetDir, temp, perSnapLimit, options.preferredSid || null, perSnapStats);
     } else {
-      walkFn(targetDir, temp, perSnapLimit, null, '', perSnapStats);
+      await walkFn(targetDir, temp, perSnapLimit, null, '', perSnapStats);
     }
     if (perSnapStats.truncated) {
       warnings.push(
@@ -2420,7 +2830,7 @@ async function scanVssSnapshotsForPrefix(relPrefix, existingPathsSet, outList, m
       );
     }
     for (const item of temp) {
-      if (outList.length >= maxFiles) {
+      if (vssAdded >= maxFiles) {
         hitVssTotalCap = true;
         break;
       }
@@ -2452,6 +2862,7 @@ async function scanVssSnapshotsForPrefix(relPrefix, existingPathsSet, outList, m
         }
       }
       outList.push(item);
+      vssAdded++;
     }
   }
   if (hitVssTotalCap) {
@@ -2473,7 +2884,7 @@ function scopeNtfsPartsForTarget(volumes, target, isVolumeHandle) {
   return ntfsParts;
 }
 
-async function huntDeletedInBackingDrive(backing, isRecycleBin, maxEntries = 2000) {
+async function huntDeletedInBackingDrive(backing, isRecycleBin, maxEntries = 2000, options = {}) {
   const candidatesToOpen = [];
   if (backing.volumeDevicePath) {
     candidatesToOpen.push({ path: backing.volumeDevicePath, isVol: true });
@@ -2515,6 +2926,14 @@ async function huntDeletedInBackingDrive(backing, isRecycleBin, maxEntries = 200
     }
     if (limitBytes <= 0) limitBytes = 512 * 1024 * 1024 * 1024;
 
+    const scanMode = options.scanMode === 'full' ? 'full' : 'quick';
+    const maxMftRecords =
+      Number(options.maxMftRecords) > 0
+        ? Number(options.maxMftRecords)
+        : scanMode === 'full'
+          ? DEFAULT_MAX_HUNT_RECORDS_FULL
+          : DEFAULT_MAX_HUNT_RECORDS;
+
     const warnings = [];
     const sectorSize = detectSectorSizeSync(fd);
     const volumes = detectVolumesFromDisk(fd, limitBytes, sectorSize);
@@ -2522,7 +2941,20 @@ async function huntDeletedInBackingDrive(backing, isRecycleBin, maxEntries = 200
 
     const candidates = [];
     if (ntfsParts.length > 0) {
-      const mftRes = scanNtfsMftContiguous(fd, openedSpec.path, ntfsParts, limitBytes, false, DEFAULT_MAX_HUNT_RECORDS);
+      const mftRes = await scanNtfsMftContiguousAsync(
+        fd,
+        openedSpec.path,
+        ntfsParts,
+        limitBytes,
+        false,
+        maxMftRecords,
+        null,
+        {
+          skipHeaderSample: true,
+          keepRecycleIStubHeaders: isRecycleBin,
+          usnTailRuns: scanMode === 'full' ? 16 : 4,
+        },
+      );
       candidates.push(...mftRes.entries);
       if (mftRes.warnings?.length) warnings.push(...mftRes.warnings);
     }
@@ -2550,14 +2982,15 @@ async function huntDeletedInBackingDrive(backing, isRecycleBin, maxEntries = 200
         );
       }
       const filtered = allFiltered.slice(0, maxEntries);
+      hydrateEntryHeaderSamplesSync(fd, filtered, limitBytes, sectorSize);
       return { status: warnings.length > 0 ? 'partial' : 'scanned', entries: filtered, warnings };
     }
 
-    const normPrefix = (backing.relPrefix || '').toLowerCase().replace(/^\\+|\\+$/g, '');
+    const normPrefix = (backing.relPrefix || '').normalize('NFC').toLowerCase().replace(/^\\+|\\+$/g, '');
     const filtered = [];
     let exceededDeletedCap = false;
     for (const item of candidates) {
-      const itemPath = String(item.originalPath || '').toLowerCase().replace(/^\\+|\\+$/g, '');
+      const itemPath = String(item.originalPath || '').normalize('NFC').toLowerCase().replace(/^\\+|\\+$/g, '');
       const matches = !normPrefix || itemPath === normPrefix || itemPath.startsWith(`${normPrefix}\\`);
       if (!matches) continue;
       if (filtered.length >= maxEntries) {
@@ -2571,6 +3004,7 @@ async function huntDeletedInBackingDrive(backing, isRecycleBin, maxEntries = 200
         `Deleted folder lookup reached the ${maxEntries.toLocaleString()} entry cap; additional deleted matches on ${backing.driveLetter || 'the drive'} were omitted.`,
       );
     }
+    hydrateEntryHeaderSamplesSync(fd, filtered, limitBytes, sectorSize);
     return { status: warnings.length > 0 ? 'partial' : 'scanned', entries: filtered, warnings };
   } catch (err) {
     return {
@@ -2641,6 +3075,61 @@ function readDiskBytesDetailedFromFdSync(fd, startByte = 0, maxBytes = 64 * 1024
 
 function readDiskBytesFromFdSync(fd, startByte = 0, maxBytes = 64 * 1024 * 1024, sectorSizeHint = 0) {
   return readDiskBytesDetailedFromFdSync(fd, startByte, maxBytes, sectorSizeHint).buffer;
+}
+
+function readDiskRunsBytesFromFdSync(fd, runs, maxBytes = 64 * 1024 * 1024, sectorSizeHint = 0) {
+  const safeMax = Number.isFinite(Number(maxBytes))
+    ? Math.max(0, Math.min(512 * 1024 * 1024, Math.floor(Number(maxBytes))))
+    : 64 * 1024 * 1024;
+  if (safeMax === 0 || !Array.isArray(runs) || runs.length === 0) return Buffer.alloc(0);
+
+  const chunks = [];
+  let collected = 0;
+  for (const run of runs) {
+    if (collected >= safeMax) break;
+    const rawLen = Number(run?.length ?? 0);
+    if (!Number.isFinite(rawLen) || rawLen <= 0) continue;
+    const take = Math.min(safeMax - collected, Math.floor(rawLen));
+    const runOffset = Number(run?.offset ?? -1);
+    if (!Number.isFinite(runOffset) || runOffset < 0) {
+      chunks.push(Buffer.alloc(take));
+      collected += take;
+      continue;
+    }
+    const part = readDiskBytesFromFdSync(fd, runOffset, take, sectorSizeHint);
+    if (part.length === 0) break;
+    chunks.push(part);
+    collected += part.length;
+    if (part.length < take) break;
+  }
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, collected);
+}
+
+function sortWindowsDrivesCjs(drives) {
+  if (!Array.isArray(drives)) return [];
+  const normalizeLetters = (letters) =>
+    Array.isArray(letters)
+      ? [...letters]
+          .map((l) => String(l || '').trim().toUpperCase())
+          .filter(Boolean)
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      : [];
+
+  return drives
+    .map((d) => ({
+      ...d,
+      letters: normalizeLetters(d.letters),
+    }))
+    .sort((a, b) => {
+      const aLetter = a.letters[0];
+      const bLetter = b.letters[0];
+      if (aLetter && bLetter) {
+        if (aLetter !== bLetter) return aLetter < bLetter ? -1 : 1;
+      } else if (aLetter || bLetter) {
+        return aLetter ? -1 : 1;
+      }
+      return Number(a.number ?? 0) - Number(b.number ?? 0);
+    });
 }
 
 function buildBitLockerUnlockSpec({ driveLetter, recoveryKey, password } = {}) {
@@ -3084,7 +3573,7 @@ if (app && typeof app.whenReady === 'function') {
       const parts = await runPowerShellJson(
         'Get-Partition | Select-Object DiskNumber, PartitionNumber, DriveLetter, Size, Type | ConvertTo-Json -Compress',
       );
-      return disks.map((d) => ({
+      const mapped = disks.map((d) => ({
         number: Number(d.Number ?? 0),
         devicePath: `\\\\.\\PhysicalDrive${Number(d.Number ?? 0)}`,
         name: String(d.FriendlyName || `PhysicalDrive${d.Number ?? 0}`),
@@ -3097,6 +3586,7 @@ if (app && typeof app.whenReady === 'function') {
           .map((p) => `${String(p.DriveLetter).trim()}:`)
           .filter(Boolean),
       }));
+      return sortWindowsDrivesCjs(mapped);
     });
 
     ipcMain.handle('win:list-volumes', async () => {
@@ -3509,7 +3999,7 @@ if (app && typeof app.whenReady === 'function') {
 
     ipcMain.handle(
       'win:read-disk-bytes',
-      async (_event, { devicePath, startByte = 0, maxBytes = 64 * 1024 * 1024, tskInode, tskOffset = 0, sectorSize } = {}) => {
+      async (_event, { devicePath, startByte = 0, maxBytes = 64 * 1024 * 1024, tskInode, tskOffset = 0, sectorSize, runs } = {}) => {
         if (typeof devicePath !== 'string' || !devicePath.trim()) {
           return new Uint8Array(0);
         }
@@ -3533,7 +4023,10 @@ if (app && typeof app.whenReady === 'function') {
 
         const fd = fs.openSync(devicePath, 'r');
         try {
-          const combined = readDiskBytesFromFdSync(fd, safeStart, safeMax, Number(sectorSize) || 0);
+          const combined =
+            Array.isArray(runs) && runs.length > 0
+              ? readDiskRunsBytesFromFdSync(fd, runs, safeMax, Number(sectorSize) || 0)
+              : readDiskBytesFromFdSync(fd, safeStart, safeMax, Number(sectorSize) || 0);
           return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength);
         } finally {
           fs.closeSync(fd);
@@ -3654,16 +4147,21 @@ if (app && typeof app.whenReady === 'function') {
       });
     });
 
-    async function scanLocationAndDeleted(targetPath) {
+    async function scanLocationAndDeleted(targetPath, scanMode = 'quick') {
       const out = [];
       const existingSet = new Set();
       const warnings = [];
-      const walkStats = { truncated: false };
+      const walkStats = { truncated: false, skippedDirs: 0, skippedFiles: 0 };
 
       if (targetPath) {
-        walkFolderEntries(targetPath, out, 25000, null, '', walkStats);
+        await walkFolderEntriesAsync(targetPath, out, 25000, null, '', walkStats);
         if (walkStats.truncated) {
           warnings.push('Live folder listing stopped at the 25,000 file cap; additional files inside this folder were omitted.');
+        }
+        if (walkStats.skippedDirs > 0 || walkStats.skippedFiles > 0) {
+          warnings.push(
+            `Skipped ${walkStats.skippedDirs} unreadable folder(s) and ${walkStats.skippedFiles} locked/unreadable file(s) inside "${targetPath}".`,
+          );
         }
         for (const item of out) {
           existingSet.add(`${String(item.relPath || item.filename).toLowerCase()}|${item.size}`);
@@ -3684,8 +4182,9 @@ if (app && typeof app.whenReady === 'function') {
             driveLetter: backing.driveLetter,
             volLetterByGuid,
             warnings,
+            maxSnapshotsPerVolume: scanMode === 'full' ? 12 : 3,
           });
-          const delRes = await huntDeletedInBackingDrive(backing, false, 10000);
+          const delRes = await huntDeletedInBackingDrive(backing, false, 10000, { scanMode });
           deletedLookupStatus = delRes.status;
           if (delRes.warnings?.length) warnings.push(...delRes.warnings);
           if (delRes.entries.length > 0) {
@@ -3703,7 +4202,7 @@ if (app && typeof app.whenReady === 'function') {
       };
     }
 
-    async function scanAllRecycleBinsAndEmptiedNtfs() {
+    async function scanAllRecycleBinsAndEmptiedNtfs(scanMode = 'quick') {
       const out = [];
       const existingLiveOrVssKeys = new Set();
 
@@ -3744,12 +4243,17 @@ if (app && typeof app.whenReady === 'function') {
         rootSet.add(`${(process.env.SystemDrive || 'C:').replace(/:$/, '')}:\\`);
       }
 
-      const recycleStats = { truncated: false };
+      const recycleStats = { truncated: false, skippedDirs: 0, skippedFiles: 0 };
       for (const rootDir of rootSet) {
-        scanRecycleDir(path.join(rootDir, '$Recycle.Bin'), out, 25000, currentSid, recycleStats);
+        await scanRecycleDirAsync(path.join(rootDir, '$Recycle.Bin'), out, 25000, currentSid, recycleStats);
       }
       if (recycleStats.truncated) {
         warnings.push('Live $Recycle.Bin listing stopped at the 25,000 item cap; additional recycled entries were omitted.');
+      }
+      if (recycleStats.skippedDirs > 0 || recycleStats.skippedFiles > 0) {
+        warnings.push(
+          `Skipped ${recycleStats.skippedDirs} protected/unreadable Recycle Bin folder(s) and ${recycleStats.skippedFiles} locked file(s).`,
+        );
       }
       for (const item of out) {
         existingLiveOrVssKeys.add(`${String(item.originalPath || item.filename).toLowerCase()}|${item.size}`);
@@ -3761,6 +4265,7 @@ if (app && typeof app.whenReady === 'function') {
         preferredSid: currentSid,
         volLetterByGuid,
         warnings,
+        maxSnapshotsPerVolume: scanMode === 'full' ? 12 : 3,
       });
       const vssCount = out.length - liveCount;
 
@@ -3793,6 +4298,7 @@ if (app && typeof app.whenReady === 'function') {
           },
           true,
           Math.max(200, 10000 - emptiedCount),
+          { scanMode },
         );
 
         if (res.warnings?.length) warnings.push(...res.warnings);
@@ -3850,17 +4356,17 @@ if (app && typeof app.whenReady === 'function') {
       };
     }
 
-    ipcMain.handle('win:scan-folder', async (_event, folderPath) => {
-      return await scanLocationAndDeleted(folderPath);
+    ipcMain.handle('win:scan-folder', async (_event, folderPath, scanMode = 'quick') => {
+      return await scanLocationAndDeleted(folderPath, scanMode);
     });
 
-    ipcMain.handle('win:scan-recycle-bin', async () => {
-      return await scanAllRecycleBinsAndEmptiedNtfs();
+    ipcMain.handle('win:scan-recycle-bin', async (_event, scanMode = 'quick') => {
+      return await scanAllRecycleBinsAndEmptiedNtfs(scanMode);
     });
 
-    ipcMain.handle('win:scan-desktop', async () => {
+    ipcMain.handle('win:scan-desktop', async (_event, scanMode = 'quick') => {
       const desktopPath = app.getPath('desktop');
-      return await scanLocationAndDeleted(desktopPath);
+      return await scanLocationAndDeleted(desktopPath, scanMode);
     });
 
     ipcMain.handle('win:pause-drive-scan', async (_event, scanId) => {
@@ -4012,7 +4518,7 @@ async function scanLostPartitionsHandlerImpl({
     const statSize = fs.fstatSync(fd).size;
     const limitBytes = totalBytes > 0 ? Math.min(totalBytes, statSize || totalBytes) : statSize;
     const sectorSize = detectSectorSizeSync(fd);
-    const partitions = scanLostPartitionsFromFd(fd, limitBytes, sectorSize);
+    const partitions = await scanLostPartitionsFromFdAsync(fd, limitBytes, sectorSize);
     const warnings = [...(partitions.warnings || [])];
     const resolvedSec = partitions.sectorSize || sectorSize;
 
@@ -4086,6 +4592,8 @@ async function startDriveScanHandlerImpl(
   const scanWarnings = [];
   let foundBytes = 0;
 
+  const volumesOverlap = (a, b) => Math.max(a.volStart, b.volStart) < Math.min(a.volEnd, b.volEnd);
+
   const fd = fs.openSync(devicePath, 'r');
   let limitBytes = 0;
   let sectorSize = 512;
@@ -4096,10 +4604,11 @@ async function startDriveScanHandlerImpl(
     sectorSize = detectSectorSizeSync(fd);
     step = Math.max(sectorSize, Math.floor(blockSize / sectorSize) * sectorSize);
     volumes = detectVolumesFromDisk(fd, limitBytes, sectorSize);
+    const tableVolumes = volumes.slice();
 
-    // Also include unmapped lost NTFS/FAT32/exFAT/BitLocker partitions discovered by boot-sector search (#1)
-    if (startPhase !== 'deep' && resumeOffset === 0 && !state.cancelled) {
-      const lostPartitions = scanLostPartitionsFromFd(fd, limitBytes, sectorSize);
+    // Always discover unmapped lost partitions (even on deep-only or resumed scans) while isolating overlapping allocation maps (#1, #2)
+    if (!state.cancelled) {
+      const lostPartitions = await scanLostPartitionsFromFdAsync(fd, limitBytes, sectorSize);
       if (lostPartitions.warnings?.length) {
         for (const w of lostPartitions.warnings) {
           if (!scanWarnings.includes(w)) scanWarnings.push(w);
@@ -4117,12 +4626,29 @@ async function startDriveScanHandlerImpl(
           lp.sectorSize || sectorSize,
         );
         if (recoveredVol) {
+          const overlapsListed = tableVolumes.some((tv) => volumesOverlap(recoveredVol, tv));
           recoveredVol.isLostPartition = true;
+          recoveredVol.overlapsListedVolume = overlapsListed;
+          if (overlapsListed) {
+            scanWarnings.push(
+              `Lost ${recoveredVol.fsType.toUpperCase()} partition @ ${recoveredVol.volStart} overlaps an active partition; keeping its allocation map isolated to protect active volume metadata.`,
+            );
+          }
           knownVolStarts.add(lp.startOffset);
           volumes.push(recoveredVol);
         }
       }
+    }
 
+    const primaryBitmaps = [];
+    const lostBitmaps = [];
+    const pushVolumeBitmap = (vol, bmInfo) => {
+      if (vol.overlapsListedVolume) return;
+      if (vol.isLostPartition) lostBitmaps.push(bmInfo);
+      else primaryBitmaps.push(bmInfo);
+    };
+
+    if (startPhase !== 'deep' && resumeOffset === 0 && !state.cancelled) {
       sendEvent('win:drive-scan-progress', {
         scanId,
         currentBytes: 0,
@@ -4144,12 +4670,13 @@ async function startDriveScanHandlerImpl(
           includeExisting,
           DEFAULT_MAX_MFT_RECORDS,
           state,
+          { skipHeaderSample: true, keepRecycleIStubHeaders: true },
         );
         if (ntfsQuick.warnings?.length) scanWarnings.push(...ntfsQuick.warnings);
         for (const part of ntfsParts) {
           const bm = ntfsQuick.bitmapByVol.get(part.volStart);
           if (bm && bm.length > 0) {
-            allocatedBitmaps.push({
+            pushVolumeBitmap(part, {
               volStart: part.volStart,
               volEnd: part.volEnd,
               clusterBytes: part.clusterBytes,
@@ -4176,13 +4703,13 @@ async function startDriveScanHandlerImpl(
 
         const fsList =
           vol.fsType === 'fat32'
-            ? scanFat32VolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting)
+            ? scanFat32VolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting, 25000, { skipHeaderSample: true })
             : vol.fsType === 'exfat'
-              ? scanExfatVolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting)
+              ? scanExfatVolumeFromFd(fd, devicePath, vol, limitBytes, includeExisting, 25000, { skipHeaderSample: true })
               : [];
         if (fsList.warnings?.length) scanWarnings.push(...fsList.warnings);
         if (vol.fsType === 'exfat' && fsList.bitmap && fsList.bitmap.length > 0) {
-          allocatedBitmaps.push({
+          pushVolumeBitmap(vol, {
             volStart: fsList.heapStart || vol.heapOffset,
             volEnd: vol.volEnd,
             clusterBytes: vol.clusterBytes,
@@ -4191,7 +4718,7 @@ async function startDriveScanHandlerImpl(
             sectorValidity: fsList.bitmap.sectorValidity,
           });
         } else if (vol.fsType === 'fat32' && fsList.bitmap && fsList.bitmap.length > 0) {
-          allocatedBitmaps.push({
+          pushVolumeBitmap(vol, {
             volStart: fsList.dataStart,
             volEnd: vol.volEnd,
             clusterBytes: vol.clusterBytes,
@@ -4201,6 +4728,12 @@ async function startDriveScanHandlerImpl(
           });
         }
         for (const item of fsList) {
+          if (vol.isLostPartition) {
+            item.isLostPartition = true;
+            item.partitionName = vol.overlapsListedVolume
+              ? `Overlapping Lost Partition (${vol.fsType.toUpperCase()})`
+              : `Lost Partition (${vol.fsType.toUpperCase()})`;
+          }
           results.push(item);
           quickBatch.push(item);
           foundBytes += item.size;
@@ -4276,23 +4809,28 @@ async function startDriveScanHandlerImpl(
       }
 
       if (quickBatch.length > 0) {
-        for (let i = 0; i < quickBatch.length; i += 250) {
+        for (let i = 0; i < quickBatch.length; i += 2000) {
+          if (state.cancelled) break;
           sendEvent('win:drive-scan-batch', {
             scanId,
-            entries: quickBatch.slice(i, i + 250),
+            entries: quickBatch.slice(i, i + 2000),
           });
+          if (i + 2000 < quickBatch.length) {
+            await new Promise((r) => setImmediate(r));
+          }
         }
       }
     } else if (unallocatedOnly && !state.cancelled) {
-      // Load NTFS + exFAT + FAT32 allocation bitmaps when deep-only scan starts directly (#4)
-      const ntfsParts = volumes.filter((v) => v.fsType === 'ntfs');
+      // Load NTFS + exFAT + FAT32 allocation bitmaps (never letting overlapping lost partitions override active ones)
+      const nonOverlappingVols = volumes.filter((v) => !v.overlapsListedVolume);
+      const ntfsParts = nonOverlappingVols.filter((v) => v.fsType === 'ntfs');
       if (ntfsParts.length > 0) {
         const bmRes = loadNtfsBitmapsOnly(fd, ntfsParts, limitBytes);
         if (bmRes.warnings?.length) scanWarnings.push(...bmRes.warnings);
         for (const part of ntfsParts) {
           const bm = bmRes.bitmapByVol.get(part.volStart);
           if (bm && bm.length > 0) {
-            allocatedBitmaps.push({
+            pushVolumeBitmap(part, {
               volStart: part.volStart,
               volEnd: part.volEnd,
               clusterBytes: part.clusterBytes,
@@ -4303,19 +4841,26 @@ async function startDriveScanHandlerImpl(
           }
         }
       }
-      const exfatParts = volumes.filter((v) => v.fsType === 'exfat');
+      const exfatParts = nonOverlappingVols.filter((v) => v.fsType === 'exfat');
       if (exfatParts.length > 0) {
         const exBm = readExfatBitmapOnly(fd, exfatParts, limitBytes, sectorSize);
         if (exBm.warnings?.length) scanWarnings.push(...exBm.warnings);
-        allocatedBitmaps.push(...exBm.bitmaps);
+        for (let i = 0; i < exBm.bitmaps.length; i++) {
+          const srcPart = exfatParts.find((p) => exBm.bitmaps[i].volEnd === p.volEnd) || exfatParts[0];
+          pushVolumeBitmap(srcPart, exBm.bitmaps[i]);
+        }
       }
-      const fat32Parts = volumes.filter((v) => v.fsType === 'fat32');
+      const fat32Parts = nonOverlappingVols.filter((v) => v.fsType === 'fat32');
       if (fat32Parts.length > 0) {
         const fatBm = readFat32BitmapOnly(fd, fat32Parts, limitBytes, sectorSize);
         if (fatBm.warnings?.length) scanWarnings.push(...fatBm.warnings);
-        allocatedBitmaps.push(...fatBm.bitmaps);
+        for (let i = 0; i < fatBm.bitmaps.length; i++) {
+          const srcPart = fat32Parts.find((p) => fatBm.bitmaps[i].volEnd === p.volEnd) || fat32Parts[0];
+          pushVolumeBitmap(srcPart, fatBm.bitmaps[i]);
+        }
       }
     }
+    allocatedBitmaps.push(...primaryBitmaps, ...lostBitmaps);
   } finally {
     fs.closeSync(fd);
   }
@@ -4362,6 +4907,7 @@ async function startDriveScanHandlerImpl(
   let skippedBytes = 0;
   let unverifiedWorkerCoverage = false;
   let workerEarlyEof = false;
+  let lastWorkerProgressEmitMs = 0;
 
   await new Promise((resolveAll) => {
     let finished = 0;
@@ -4418,18 +4964,22 @@ async function startDriveScanHandlerImpl(
         } else if (msg.type === 'progress') {
           totalBytesRead = Math.min(limitBytes, totalBytesRead + (msg.deltaBytes || 0));
           if (msg.latestName) latestName = msg.latestName;
-          sendEvent('win:drive-scan-progress', {
-            scanId,
-            currentBytes: totalBytesRead,
-            totalBytes: limitBytes,
-            percent: Math.min(99, Math.round((totalBytesRead / Math.max(1, limitBytes)) * 100)),
-            foundCount: results.length,
-            foundBytes,
-            latestName,
-            phase: 'deep',
-            skippedSectors,
-            skippedBytes,
-          });
+          const nowMs = Date.now();
+          if (nowMs - lastWorkerProgressEmitMs >= 100 || totalBytesRead >= limitBytes) {
+            lastWorkerProgressEmitMs = nowMs;
+            sendEvent('win:drive-scan-progress', {
+              scanId,
+              currentBytes: totalBytesRead,
+              totalBytes: limitBytes,
+              percent: Math.min(99, Math.round((totalBytesRead / Math.max(1, limitBytes)) * 100)),
+              foundCount: results.length,
+              foundBytes,
+              latestName,
+              phase: 'deep',
+              skippedSectors,
+              skippedBytes,
+            });
+          }
         } else if (msg.type === 'bad-sectors') {
           skippedSectors += Number(msg.skippedSectors || 0);
           skippedBytes += Number(msg.skippedBytes || 0);
@@ -5081,6 +5631,7 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
 module.exports = {
   detectVolumesFromDisk,
   scanLostPartitionsFromFd,
+  scanLostPartitionsFromFdAsync,
   scanLostPartitionsHandlerImpl,
   startDriveScanHandlerImpl,
   scanFat32VolumeFromFd,
@@ -5088,6 +5639,7 @@ module.exports = {
   scanNtfsMftContiguous,
   scanNtfsMftContiguousAsync,
   parseMftRecordBuffer,
+  hydrateEntryHeaderSamplesSync,
   applyMftUsaFixup,
   readNtfsBootAndMftLayout,
   resolveMftRecordByteOffset,
@@ -5098,14 +5650,20 @@ module.exports = {
   huntDeletedInBackingDrive,
   scanVssSnapshotsForPrefix,
   walkFolderEntries,
+  walkFolderEntriesAsync,
   scanRecycleDir,
+  scanRecycleDirAsync,
   parseRecycleIFileBuffer,
   buildBitLockerUnlockSpec,
   checkSameSourcePaths,
   readDiskBytesFromFdSync,
+  readDiskRunsBytesFromFdSync,
   readDiskBytesDetailedFromFdSync,
+  sortWindowsDrivesCjs,
   streamExtentToFdSync,
   recoverFilesImpl,
   DEFAULT_MAX_MFT_RECORDS,
+  DEFAULT_MAX_HUNT_RECORDS,
+  DEFAULT_MAX_HUNT_RECORDS_FULL,
   NTFS_BITMAP_MAX_BYTES,
 };

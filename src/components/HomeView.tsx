@@ -22,6 +22,7 @@ import { EngineCapabilities, ScanMode } from '../engine/explorerTypes';
 import { RecoverySelfTestResult, runRecoverySelfTest } from '../engine/recoveryHealth';
 import {
   getDesktopBridge,
+  sortWindowsDrivesLikeThisPc,
   WindowsDriveInfo,
   WindowsVolumeInfo,
 } from '../engine/desktopBridge';
@@ -37,8 +38,8 @@ interface HomeViewProps {
   capabilities: EngineCapabilities | null;
   onRelaunchAsAdmin: () => Promise<void>;
   onScanPhysicalDrive: (drive: WindowsDriveInfo) => Promise<void>;
-  onOpenDiskPicker: () => void;
-  onScanFolder: () => void;
+  onOpenDiskPicker: () => void | Promise<void>;
+  onScanFolder: () => void | Promise<void>;
   onScanRecycleBin: () => Promise<void>;
   onScanDesktop: () => Promise<void>;
   onOpenUnknownFiles: () => void;
@@ -74,6 +75,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     'recycle' | 'desktop' | 'folder' | 'image' | 'unknown' | null
   >(desktop ? null : 'image');
   const [scanningDrivePath, setScanningDrivePath] = useState<string | null>(null);
+  const [busyQuickTarget, setBusyQuickTarget] = useState<string | null>(null);
   const [elevating, setElevating] = useState<boolean>(false);
   const [selfTestBusy, setSelfTestBusy] = useState<boolean>(false);
   const [selfTestResult, setSelfTestResult] = useState<RecoverySelfTestResult | null>(null);
@@ -82,10 +84,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
     if (!desktop) return;
     setLoadingDrives(true);
     try {
-      const [drvList, volList] = await Promise.all([
+      const [rawDrvList, volList] = await Promise.all([
         desktop.listWindowsDrives(),
         desktop.listWindowsVolumes(),
       ]);
+      const drvList = sortWindowsDrivesLikeThisPc(rawDrvList);
       setDrives(drvList);
       setVolumes(volList);
       setSelectedDevicePath((cur) => {
@@ -101,8 +104,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
     if (!desktop) return;
     let active = true;
     Promise.all([desktop.listWindowsDrives(), desktop.listWindowsVolumes()])
-      .then(([drvList, volList]) => {
+      .then(([rawDrvList, volList]) => {
         if (!active) return;
+        const drvList = sortWindowsDrivesLikeThisPc(rawDrvList);
         setDrives(drvList);
         setVolumes(volList);
         if (drvList.length > 0) {
@@ -185,23 +189,28 @@ export const HomeView: React.FC<HomeViewProps> = ({
       onOpenDiskPicker();
       return;
     }
-    switch (selectedQuickTarget) {
-      case 'recycle':
-        await onScanRecycleBin();
-        break;
-      case 'desktop':
-        await onScanDesktop();
-        break;
-      case 'folder':
-        onScanFolder();
-        break;
-      case 'unknown':
-        onOpenUnknownFiles();
-        break;
-      case 'image':
-      default:
-        onOpenDiskPicker();
-        break;
+    setBusyQuickTarget(selectedQuickTarget || 'location');
+    try {
+      switch (selectedQuickTarget) {
+        case 'recycle':
+          await onScanRecycleBin();
+          break;
+        case 'desktop':
+          await onScanDesktop();
+          break;
+        case 'folder':
+          await onScanFolder();
+          break;
+        case 'unknown':
+          onOpenUnknownFiles();
+          break;
+        case 'image':
+        default:
+          await onOpenDiskPicker();
+          break;
+      }
+    } finally {
+      setBusyQuickTarget(null);
     }
   };
 
@@ -735,6 +744,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               onClick={() => void triggerSearch()}
               disabled={
                 scanningDrivePath !== null ||
+                busyQuickTarget !== null ||
                 (section !== 'repair' &&
                   section !== 'partition' &&
                   !selectedDrive &&
@@ -744,11 +754,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
             >
               {scanningDrivePath
                 ? 'Starting Scan...'
-                : section === 'repair'
-                  ? 'Inspect Unknown File'
-                  : section === 'partition' && !selectedDrive
-                    ? 'Open Disk Image'
-                    : 'Search for Lost Data'}
+                : busyQuickTarget
+                  ? 'Scanning Location...'
+                  : section === 'repair'
+                    ? 'Inspect Unknown File'
+                    : section === 'partition' && !selectedDrive
+                      ? 'Open Disk Image'
+                      : 'Search for Lost Data'}
             </button>
           </div>
         </footer>

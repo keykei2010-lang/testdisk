@@ -48,6 +48,7 @@ export interface NativeScannedEntry {
   mftOverwritten?: boolean;
   mftBitmapIntact?: boolean;
   partitionName?: string;
+  isLostPartition?: boolean;
   details?: string;
 }
 
@@ -202,6 +203,7 @@ export interface DesktopBridge {
     tskInode?: string,
     tskOffset?: number,
     sectorSize?: number,
+    runs?: { offset: number; length: number }[],
   ) => Promise<Uint8Array>;
   readDiskBytesDetailed?: (
     devicePath: string,
@@ -223,9 +225,9 @@ export interface DesktopBridge {
   identifyFilesNative: (filePaths: string[]) => Promise<Record<string, string>>;
   pickDiskImage: () => Promise<{ path: string; name: string; sizeBytes: number } | null>;
   pickFolder: () => Promise<string | null>;
-  scanFolder: (folderPath: string) => Promise<LocationScanResponse>;
-  scanRecycleBin: () => Promise<LocationScanResponse>;
-  scanDesktop: () => Promise<LocationScanResponse>;
+  scanFolder: (folderPath: string, scanMode?: 'quick' | 'full') => Promise<LocationScanResponse>;
+  scanRecycleBin: (scanMode?: 'quick' | 'full') => Promise<LocationScanResponse>;
+  scanDesktop: (scanMode?: 'quick' | 'full') => Promise<LocationScanResponse>;
   scanLostPartitions: (params: {
     devicePath: string;
     totalBytes?: number;
@@ -279,6 +281,32 @@ export interface DesktopBridge {
     unverifiedDestination?: boolean;
     error?: string;
   }>;
+}
+
+export function sortWindowsDrivesLikeThisPc(drives: WindowsDriveInfo[]): WindowsDriveInfo[] {
+  const normalizeLetter = (raw: string): string => {
+    const m = String(raw || '').trim().toUpperCase().match(/^([A-Z]):?/);
+    return m ? `${m[1]}:` : String(raw || '').trim().toUpperCase();
+  };
+
+  return drives
+    .map((d) => ({
+      ...d,
+      letters: Array.from(new Set((d.letters || []).map(normalizeLetter).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b),
+      ),
+    }))
+    .sort((a, b) => {
+      const aLetter = a.letters[0] || '';
+      const bLetter = b.letters[0] || '';
+      if (aLetter && !bLetter) return -1;
+      if (!aLetter && bLetter) return 1;
+      if (aLetter && bLetter && aLetter !== bLetter) {
+        return aLetter.localeCompare(bLetter);
+      }
+      if (a.number !== b.number) return a.number - b.number;
+      return a.devicePath.localeCompare(b.devicePath);
+    });
 }
 
 export function getDesktopBridge(): DesktopBridge | null {

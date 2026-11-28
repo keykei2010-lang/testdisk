@@ -4,10 +4,7 @@ import { FILE_FORMATS, FileFamily } from '../engine/signatures';
 import {
   DeletedFilter,
   GridThumbSize,
-  GroupByKey,
   RecoveryLikelihoodTier,
-  SortDir,
-  SortKey,
 } from '../engine/explorerTypes';
 
 interface FilterPopoverProps {
@@ -22,9 +19,6 @@ interface FilterPopoverProps {
   hideDuplicates: boolean;
   unallocatedOnly: boolean;
   gridThumbSize: GridThumbSize;
-  sortKey: SortKey;
-  sortDir: SortDir;
-  groupBy: GroupByKey;
   onChangeBlockSize: (size: number) => void;
   onChangeParanoid: (val: boolean) => void;
   onChangeKeepCorrupted: (val: boolean) => void;
@@ -36,9 +30,6 @@ interface FilterPopoverProps {
   onChangeHideDuplicates: (val: boolean) => void;
   onChangeUnallocatedOnly: (val: boolean) => void;
   onChangeGridThumbSize: (val: GridThumbSize) => void;
-  onChangeSortKey: (val: SortKey) => void;
-  onChangeSortDir: (val: SortDir) => void;
-  onChangeGroupBy: (val: GroupByKey) => void;
   onApplyAndRescan: () => void;
   onClose: () => void;
 }
@@ -57,9 +48,6 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
   hideDuplicates,
   unallocatedOnly,
   gridThumbSize,
-  sortKey,
-  sortDir,
-  groupBy,
   onChangeBlockSize,
   onChangeParanoid,
   onChangeKeepCorrupted,
@@ -71,9 +59,6 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
   onChangeHideDuplicates,
   onChangeUnallocatedOnly,
   onChangeGridThumbSize,
-  onChangeSortKey,
-  onChangeSortDir,
-  onChangeGroupBy,
   onApplyAndRescan,
   onClose,
 }) => {
@@ -107,7 +92,7 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
           <div className="flex items-center gap-2">
             <SlidersHorizontal className="w-4 h-4 text-[#4C8DFF]" />
             <h3 id="filter-modal-title" className="text-sm font-semibold text-slate-100">
-              Filter, Sort &amp; Scan Options
+              Filter &amp; Scan Options
             </h3>
           </div>
           <button
@@ -122,46 +107,6 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
 
         <div className="overflow-y-auto p-5 space-y-5 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-[#181B22] p-4 rounded-md border border-[#2C313E]">
-            <div>
-              <label className="block font-medium text-slate-300 mb-1.5">Sort By</label>
-              <div className="flex gap-2">
-                <select
-                  value={sortKey}
-                  onChange={(e) => onChangeSortKey(e.target.value as SortKey)}
-                  className="flex-1 px-3 py-1.5 rounded bg-[#222630] border border-[#343A48] text-slate-100"
-                >
-                  <option value="name">Name</option>
-                  <option value="date">Date Modified</option>
-                  <option value="type">File Type</option>
-                  <option value="size">File Size</option>
-                  <option value="likelihood">Recovery Health</option>
-                  <option value="origin">Origin / Partition</option>
-                </select>
-                <select
-                  value={sortDir}
-                  onChange={(e) => onChangeSortDir(e.target.value as SortDir)}
-                  className="px-2.5 py-1.5 rounded bg-[#222630] border border-[#343A48] text-slate-100"
-                >
-                  <option value="asc">Asc ↑</option>
-                  <option value="desc">Desc ↓</option>
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="block font-medium text-slate-300 mb-1.5">Group Files By</label>
-              <select
-                value={groupBy}
-                onChange={(e) => onChangeGroupBy(e.target.value as GroupByKey)}
-                className="w-full px-3 py-1.5 rounded bg-[#222630] border border-[#343A48] text-slate-100"
-              >
-                <option value="none">None (Flat List)</option>
-                <option value="likelihood">Recovery Health Tier</option>
-                <option value="type">File Type</option>
-                <option value="origin">Origin / Partition</option>
-                <option value="date">Date Modified</option>
-              </select>
-            </div>
 
             <div>
               <label className="block font-medium text-slate-300 mb-1.5">

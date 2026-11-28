@@ -29,6 +29,7 @@ export interface RecoverableItem {
   discoveryCrc32?: number;
   ntfsCompressed?: boolean;
   ntfsEncrypted?: boolean;
+  sizeEstimated?: boolean;
 }
 
 interface RecoveryModalProps {
@@ -279,6 +280,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
               discoveryCrc32: item.discoveryCrc32,
               ntfsCompressed: item.ntfsCompressed,
               ntfsEncrypted: item.ntfsEncrypted,
+              sizeEstimated: item.sizeEstimated,
               extension: item.extension,
               repairIfTruncated: shouldRepair,
               modifiedAtMs: item.modifiedAt,
@@ -294,6 +296,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
             discoveryCrc32: item.discoveryCrc32,
             ntfsCompressed: item.ntfsCompressed,
             ntfsEncrypted: item.ntfsEncrypted,
+            sizeEstimated: item.sizeEstimated,
             memoryBytes: item.data,
             extension: item.extension,
             repairIfTruncated: shouldRepair,

@@ -103,6 +103,7 @@ export interface LocationScanResponse {
   liveCount?: number;
   vssCount?: number;
   emptiedCount?: number;
+  warnings?: string[];
 }
 
 export interface BitLockerVolumeInfo {
@@ -140,6 +141,7 @@ export interface NativeRecoverRequestItem {
   discoveryCrc32?: number;
   ntfsCompressed?: boolean;
   ntfsEncrypted?: boolean;
+  sizeEstimated?: boolean;
   memoryBytes?: Uint8Array;
   extension: string;
   repairIfTruncated: boolean;

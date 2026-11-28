@@ -205,6 +205,44 @@ function isOffsetInsideNonVideoFile(offset: number, nonVideoRanges: { start: num
  * locates orphaned AVCC/HVCC/Annex-B/ADTS continuation clusters later on disk, stitches multi-extent `runs`,
  * and optionally synthesizes a valid `moov` container when missing.
  */
+function hasCompleteMoovInBufferSpan(bytes: Uint8Array, startOff: number, spanEnd: number): boolean {
+  let cursor = startOff;
+  let sawMoov = false;
+  const bound = Math.min(bytes.length, spanEnd);
+  for (let boxes = 0; boxes < 64 && cursor + 8 <= bound; boxes++) {
+    let boxSize = readU32BE(bytes, cursor);
+    const boxType = String.fromCharCode(
+      bytes[cursor + 4],
+      bytes[cursor + 5],
+      bytes[cursor + 6],
+      bytes[cursor + 7],
+    );
+    if (boxSize === 1 && cursor + 16 <= bound) {
+      const hi = readU32BE(bytes, cursor + 8);
+      const lo = readU32BE(bytes, cursor + 12);
+      boxSize = hi * 4294967296 + lo;
+    } else if (boxSize === 0) {
+      boxSize = bound - cursor;
+    }
+    if (!Number.isFinite(boxSize) || boxSize < 8 || cursor + boxSize > bound) break;
+    if (!/^[\x20-\x7e]{4}$/.test(boxType)) break;
+    if (boxType === 'moov') sawMoov = true;
+    cursor += boxSize;
+  }
+  return sawMoov;
+}
+
+function buildStitchedFilename(filename: string, ext: string): string {
+  const cleanExt = ext.replace(/^\./, '');
+  const dotIdx = filename.lastIndexOf('.');
+  if (dotIdx > 0) {
+    const stem = filename.slice(0, dotIdx);
+    const origExt = filename.slice(dotIdx);
+    return stem.endsWith('_stitched') ? filename : `${stem}_stitched${origExt}`;
+  }
+  return cleanExt ? `${filename}_stitched.${cleanExt}` : `${filename}_stitched`;
+}
+
 export function stitchFragmentedVideosInBuffer(
   diskBytes: Uint8Array,
   carvedFiles: CarvedFile[],
@@ -224,9 +262,21 @@ export function stitchFragmentedVideosInBuffer(
     .filter((f) => !VIDEO_EXTS.has(f.extension.toLowerCase()))
     .map((f) => ({ start: f.offset, end: f.offset + Math.max(step, f.size) }));
 
-  return carvedFiles.map((file) => {
+  const out: CarvedFile[] = [];
+  const seenIds = new Set(carvedFiles.map((f) => f.id));
+
+  for (const file of carvedFiles) {
+    out.push(file);
+
     const ext = file.extension.toLowerCase();
-    if (!VIDEO_EXTS.has(ext)) return file;
+    if (!VIDEO_EXTS.has(ext)) continue;
+    if (file.id.endsWith('-stitched') || (file.runs && file.runs.length > 1)) continue;
+
+    // Never alter or overwrite structurally complete / non-truncated video files (#2)
+    const declaredEnd = Math.min(diskBytes.length, file.offset + Math.max(file.size, file.calculatedSize ?? file.size));
+    if (file.status !== 'OK_TRUNCATED' || hasCompleteMoovInBufferSpan(diskBytes, file.offset, declaredEnd)) {
+      continue;
+    }
 
     const codecHint = detectCodecHint(file.data);
     // Find `mdat` header inside lead segment
@@ -243,11 +293,10 @@ export function stitchFragmentedVideosInBuffer(
       if (sz < 8 || cursor + sz > headScanEnd) break;
       cursor += sz;
     }
-    if (mdatOffset < 0) return file;
+    if (mdatOffset < 0) continue;
 
     // 1. Walk Fragment 1 forward cluster-by-cluster until foreign interruption or clean EOF
     const initialStart = file.offset;
-    const declaredEnd = Math.min(diskBytes.length, file.offset + Math.max(file.size, file.calculatedSize ?? file.size));
     let frag1End = Math.min(declaredEnd, mdatOffset + step);
     let sawInterruption = false;
 
@@ -263,8 +312,8 @@ export function stitchFragmentedVideosInBuffer(
       frag1End = Math.min(declaredEnd, pos + step);
     }
 
-    // Also inspect beyond declaredEnd if file is truncated and no interruption happened yet
-    if (!sawInterruption && file.status === 'OK_TRUNCATED') {
+    // Also inspect beyond declaredEnd if no interruption happened yet
+    if (!sawInterruption) {
       const extScanLimit = Math.min(diskBytes.length, frag1End + 2 * 1024 * 1024);
       for (let pos = frag1End; pos + 64 <= extScanLimit; pos += step) {
         if (options?.unallocatedOnly && options.allocatedChecker?.(pos)) {
@@ -286,9 +335,7 @@ export function stitchFragmentedVideosInBuffer(
     }
 
     const runs: VideoRun[] = [{ offset: initialStart, length: Math.max(0, frag1End - initialStart) }];
-    if (!sawInterruption && file.status === 'OK') {
-      return file;
-    }
+    if (!sawInterruption) continue;
 
     // 2. Scan forward across interleaved/non-contiguous sectors for orphaned continuation runs
     const scanStart = Math.ceil((frag1End + step) / step) * step;
@@ -335,9 +382,7 @@ export function stitchFragmentedVideosInBuffer(
       runs.push({ offset: activeRunStart, length: activeRunEnd - activeRunStart });
     }
 
-    if (runs.length <= 1) {
-      return file;
-    }
+    if (runs.length <= 1) continue;
 
     // 3. Merge multi-extent payload & update mdat container size so moov builder indexes all stitched frames!
     const totalLen = runs.reduce((s, r) => s + r.length, 0);
@@ -362,8 +407,14 @@ export function stitchFragmentedVideosInBuffer(
     const finalBytes = moovRes.repaired ? moovRes.data : stitched;
     const isNowOk = foundMoov || moovRes.repaired;
 
-    return {
+    let candidateId = `${file.id}-stitched`;
+    while (seenIds.has(candidateId)) candidateId = `${candidateId}-extra`;
+    seenIds.add(candidateId);
+
+    out.push({
       ...file,
+      id: candidateId,
+      filename: buildStitchedFilename(file.filename, ext),
       size: finalBytes.length,
       calculatedSize: finalBytes.length,
       status: isNowOk ? 'OK' : 'OK_TRUNCATED',
@@ -372,8 +423,10 @@ export function stitchFragmentedVideosInBuffer(
       discoveryCrc32: computeCrc32(finalBytes, 0, Math.min(65536, finalBytes.length)),
       metadata: {
         ...file.metadata,
-        details: `${file.metadata.details || `${ext.toUpperCase()} stream`} · stitched ${runs.length} non-contiguous fragments${moovRes.repaired ? ' + moov rebuilt' : ''}`,
+        details: `${file.metadata.details || `${ext.toUpperCase()} stream`} · stitched ${runs.length} non-contiguous fragments${moovRes.repaired ? ' + moov rebuilt' : ''} (extra candidate)`,
       },
-    };
-  });
+    });
+  }
+
+  return out;
 }

@@ -205,8 +205,11 @@ function parseRecycleIFileBuffer(buf) {
   };
 }
 
-function walkFolderEntries(dirPath, outList, maxFiles = 5000, recycleMeta = null, relPrefix = '') {
-  if (outList.length >= maxFiles) return;
+function walkFolderEntries(dirPath, outList, maxFiles = 5000, recycleMeta = null, relPrefix = '', stats = null) {
+  if (outList.length >= maxFiles) {
+    if (stats) stats.truncated = true;
+    return;
+  }
   let entries;
   try {
     entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -215,11 +218,14 @@ function walkFolderEntries(dirPath, outList, maxFiles = 5000, recycleMeta = null
   }
 
   for (const entry of entries) {
-    if (outList.length >= maxFiles) break;
+    if (outList.length >= maxFiles) {
+      if (stats) stats.truncated = true;
+      break;
+    }
     const full = path.join(dirPath, entry.name);
     const childRel = relPrefix ? path.join(relPrefix, entry.name) : entry.name;
     if (entry.isDirectory()) {
-      walkFolderEntries(full, outList, maxFiles, recycleMeta, childRel);
+      walkFolderEntries(full, outList, maxFiles, recycleMeta, childRel, stats);
     } else if (entry.isFile()) {
       try {
         const info = readHeaderSample(full, 65536);
@@ -254,8 +260,12 @@ function walkFolderEntries(dirPath, outList, maxFiles = 5000, recycleMeta = null
   }
 }
 
-function scanRecycleDir(recycleRoot, outList, maxFiles = 5000, preferredSid = null) {
-  if (!fs.existsSync(recycleRoot) || outList.length >= maxFiles) return;
+function scanRecycleDir(recycleRoot, outList, maxFiles = 5000, preferredSid = null, stats = null) {
+  if (!fs.existsSync(recycleRoot)) return;
+  if (outList.length >= maxFiles) {
+    if (stats) stats.truncated = true;
+    return;
+  }
   let sidDirs;
   try {
     sidDirs = fs.readdirSync(recycleRoot, { withFileTypes: true });
@@ -298,15 +308,18 @@ function scanRecycleDir(recycleRoot, outList, maxFiles = 5000, preferredSid = nu
     }
 
     for (const f of files) {
-      if (outList.length >= maxFiles) break;
       if (!f.name.startsWith('$R')) continue;
+      if (outList.length >= maxFiles) {
+        if (stats) stats.truncated = true;
+        break;
+      }
       const fullR = path.join(sidPath, f.name);
       const key = f.name.slice(2).toLowerCase();
       const meta = iMetaMap.get(key) || null;
 
       if (f.isDirectory()) {
         // WinDirStat ResolveRecyclePaths style: propagate parent $I path & timestamp to nested children
-        walkFolderEntries(fullR, outList, maxFiles, meta, '');
+        walkFolderEntries(fullR, outList, maxFiles, meta, '', stats);
         continue;
       }
       try {
@@ -336,206 +349,87 @@ function scanRecycleDir(recycleRoot, outList, maxFiles = 5000, preferredSid = nu
   }
 }
 
-// Fast MP4/MOV/HEIC atom walker on open fd (tracks ftyp/moov/mdat & 64-bit largesize boxes)
-function measureMp4FromFd(fd, startOffset, maxEnd) {
-  let pos = startOffset;
-  const hdr = Buffer.allocUnsafe(16);
-  let sawMoov = false;
-  let sawMdat = false;
-  let lastValidEnd = startOffset;
+function inspectVolumeBootAtOffset(fd, limitBytes, sectorSize, startByte, totalBytesFromTable, detectedSecSize = sectorSize) {
+  if (startByte < 0 || startByte + 512 > limitBytes) return null;
+  const boot = Buffer.allocUnsafe(512);
+  try {
+    if (readAlignedSync(fd, boot, 0, 512, startByte, detectedSecSize) < 512) return null;
+  } catch {
+    return null;
+  }
+  if (boot[510] !== 0x55 || boot[511] !== 0xaa) return null;
 
-  for (let boxes = 0; boxes < 128 && pos + 8 <= maxEnd; boxes++) {
-    const n = fs.readSync(fd, hdr, 0, 16, pos);
-    if (n < 8) break;
-    let boxSize = hdr.readUInt32BE(0);
-    const boxType = hdr.toString('ascii', 4, 8);
-    if (boxSize === 1 && n >= 16) {
-      const hi = hdr.readUInt32BE(8);
-      const lo = hdr.readUInt32BE(12);
-      boxSize = hi * 4294967296 + lo;
-    } else if (boxSize === 0) {
-      boxSize = maxEnd - pos;
-    }
-    if (boxSize < 8 || pos + boxSize > maxEnd) break;
-    if (!/^[\x20-\x7e]{4}$/.test(boxType)) break;
-    if (boxType === 'moov') sawMoov = true;
-    if (boxType === 'mdat') sawMdat = true;
-    pos += boxSize;
-    lastValidEnd = pos;
+  const oem = boot.toString('ascii', 3, 11);
+  if (oem === '-FVE-FS-') {
+    return {
+      fsType: 'bitlocker',
+      volStart: startByte,
+      volEnd: Math.min(limitBytes, startByte + totalBytesFromTable),
+      clusterBytes: 4096,
+      sectorSize: detectedSecSize,
+    };
   }
 
-  if (!sawMoov && !sawMdat) return null;
-  return {
-    size: lastValidEnd - startOffset,
-    truncated: sawMdat && !sawMoov,
-  };
-}
-
-// Digler-inspired JPEG marker-segment walker on open fd:
-// Jumps APP0/APP1(EXIF thumbnails)/DQT/DHT/SOF cleanly by exact 16-bit segment lengths until SOS (0xDA),
-// then scans entropy stream honoring 0xFF 0x00 stuffing & RSTn markers for the real 0xFFD9 EOI.
-function measureJpgFromFd(fd, startOffset, maxEnd) {
-  const maxJpg = Math.min(maxEnd, startOffset + 48 * 1024 * 1024);
-  const segHdr = Buffer.allocUnsafe(4);
-  let pos = startOffset + 2;
-  let sawSos = false;
-
-  for (let segs = 0; segs < 256 && pos + 2 <= maxJpg; segs++) {
-    const n = fs.readSync(fd, segHdr, 0, 4, pos);
-    if (n < 2) break;
-    if (segHdr[0] !== 0xff) {
-      if (sawSos) break;
-      return null;
-    }
-    let mIdx = 1;
-    while (mIdx < n && segHdr[mIdx] === 0xff) {
-      pos++;
-      mIdx++;
-    }
-    const marker = segHdr[mIdx];
-    pos += 2;
-    if (marker === 0xd9) {
-      return { size: pos - startOffset, truncated: false };
-    }
-    if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd8)) {
-      continue;
-    }
-    if (n < mIdx + 3) {
-      const lenBuf = Buffer.allocUnsafe(2);
-      if (fs.readSync(fd, lenBuf, 0, 2, pos) < 2) break;
-      const segLen = lenBuf.readUInt16BE(0);
-      if (segLen < 2) break;
-      pos += segLen;
-    } else {
-      const segLen = segHdr.readUInt16BE(mIdx + 1);
-      if (segLen < 2) break;
-      pos += segLen;
-    }
-    if (marker === 0xda) {
-      sawSos = true;
-      break;
-    }
+  if (oem === 'NTFS    ') {
+    const bps = boot.readUInt16LE(11);
+    const validBps = [512, 1024, 2048, 4096].includes(bps) ? bps : detectedSecSize;
+    const spc = boot[13] || 8;
+    const clusterBytes = Math.max(512, validBps * spc);
+    const rawMft = boot.readInt8(64);
+    const mftRecSize =
+      rawMft < 0
+        ? 1 << Math.min(12, Math.max(9, -rawMft))
+        : Math.max(512, Math.min(4096, (rawMft || 1) * clusterBytes));
+    const totalSectors = Number(boot.readBigUInt64LE(40));
+    const ntfsTotalBytes =
+      Number.isFinite(totalSectors) && totalSectors > 0 ? totalSectors * validBps : totalBytesFromTable;
+    return {
+      fsType: 'ntfs',
+      volStart: startByte,
+      volEnd: Math.min(limitBytes, startByte + Math.max(totalBytesFromTable || 0, ntfsTotalBytes || 0)),
+      clusterBytes,
+      sectorSize: Math.max(detectedSecSize, validBps),
+      bps: validBps,
+      mftRecSize,
+    };
   }
 
-  if (!sawSos) return null;
-
-  const chunk = Buffer.allocUnsafe(262144);
-  let prevFf = false;
-  while (pos < maxJpg) {
-    const toRead = Math.min(chunk.length, maxJpg - pos);
-    const n = fs.readSync(fd, chunk, 0, toRead, pos);
-    if (n <= 0) break;
-
-    for (let i = 0; i < n; i++) {
-      const b = chunk[i];
-      if (prevFf) {
-        if (b === 0xd9) {
-          return { size: pos + i + 1 - startOffset, truncated: false };
-        }
-        prevFf = b === 0xff;
-        continue;
-      }
-      if (b === 0xff) {
-        prevFf = true;
-      }
-    }
-    pos += n;
+  if (oem === 'EXFAT   ') {
+    const bpsShift = boot[108] >= 9 && boot[108] <= 12 ? boot[108] : 9;
+    const spcShift = boot[109] <= 25 ? boot[109] : 3;
+    const bps = 1 << bpsShift;
+    const spc = 1 << spcShift;
+    const clusterBytes = bps * spc;
+    const heapOffset = startByte + boot.readUInt32LE(88) * bps;
+    const rootCluster = boot.readUInt32LE(96) || 4;
+    const rootDirOffset = heapOffset + (rootCluster - 2) * clusterBytes;
+    return {
+      fsType: 'exfat',
+      volStart: startByte,
+      volEnd: Math.min(limitBytes, startByte + totalBytesFromTable),
+      clusterBytes,
+      sectorSize: Math.max(detectedSecSize, bps),
+      heapOffset,
+      rootDirOffset,
+      bootBuf: boot,
+    };
   }
 
-  return { size: Math.min(maxJpg - startOffset, 2 * 1024 * 1024), truncated: true };
-}
-
-function measurePngFromFd(fd, startOffset, maxEnd) {
-  const hdr = Buffer.allocUnsafe(12);
-  let pos = startOffset + 8;
-  for (let i = 0; i < 256 && pos + 12 <= maxEnd; i++) {
-    const n = fs.readSync(fd, hdr, 0, 12, pos);
-    if (n < 12) break;
-    const len = hdr.readUInt32BE(0);
-    const type = hdr.toString('ascii', 4, 8);
-    if (len > 32 * 1024 * 1024) return null;
-    const nextPos = pos + 12 + len;
-    if (nextPos > maxEnd) return { size: maxEnd - startOffset, truncated: true };
-    pos = nextPos;
-    if (type === 'IEND') return { size: pos - startOffset, truncated: false };
+  const bps = boot.readUInt16LE(11);
+  const spc = boot[13];
+  const fatSz16 = boot.readUInt16LE(22);
+  const sig32 = boot.toString('ascii', 82, 90).trim();
+  if ([512, 1024, 2048, 4096].includes(bps) && spc > 0 && fatSz16 === 0 && sig32.startsWith('FAT32')) {
+    return {
+      fsType: 'fat32',
+      volStart: startByte,
+      volEnd: Math.min(limitBytes, startByte + totalBytesFromTable),
+      clusterBytes: bps * spc,
+      sectorSize: Math.max(detectedSecSize, bps),
+      bootBuf: boot,
+    };
   }
   return null;
-}
-
-function findMarkerInStream(fd, startOffset, maxScanLen, maxEnd, patternBuf) {
-  const limit = Math.min(maxEnd, startOffset + maxScanLen);
-  const scanChunk = Buffer.allocUnsafe(131072);
-  let pos = startOffset;
-  const overlap = Math.max(1, patternBuf.length - 1);
-
-  while (pos < limit) {
-    const toRead = Math.min(scanChunk.length, limit - pos);
-    const n = fs.readSync(fd, scanChunk, 0, toRead, pos);
-    if (n < patternBuf.length) break;
-    const hitIdx = scanChunk.subarray(0, n).indexOf(patternBuf);
-    if (hitIdx !== -1) {
-      return pos + hitIdx;
-    }
-    if (pos + n >= limit) break;
-    pos += n - overlap;
-  }
-  return -1;
-}
-
-function measurePdfFromFd(fd, startOffset, maxEnd) {
-  const eofMarker = Buffer.from('%%EOF', 'ascii');
-  const hit = findMarkerInStream(fd, startOffset, 64 * 1024 * 1024, maxEnd, eofMarker);
-  if (hit !== -1) {
-    let end = hit + 5;
-    const tail = Buffer.allocUnsafe(4);
-    const tn = fs.readSync(fd, tail, 0, Math.min(4, maxEnd - end), end);
-    for (let i = 0; i < tn; i++) {
-      if (tail[i] === 0x0d || tail[i] === 0x0a) end++;
-      else break;
-    }
-    return { size: end - startOffset, truncated: false };
-  }
-  return { size: Math.min(4 * 1024 * 1024, maxEnd - startOffset), truncated: true };
-}
-
-function measureZipFromFd(fd, startOffset, maxEnd) {
-  const eocdSig = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
-  const hit = findMarkerInStream(fd, startOffset, 128 * 1024 * 1024, maxEnd, eocdSig);
-  if (hit !== -1 && hit + 22 <= maxEnd) {
-    const eocdBuf = Buffer.allocUnsafe(22);
-    if (fs.readSync(fd, eocdBuf, 0, 22, hit) === 22) {
-      const commentLen = eocdBuf.readUInt16LE(20);
-      const total = Math.min(maxEnd - startOffset, hit + 22 + commentLen - startOffset);
-      return { size: total, truncated: false };
-    }
-  }
-  return { size: Math.min(8 * 1024 * 1024, maxEnd - startOffset), truncated: true };
-}
-
-function measureGifFromFd(fd, startOffset, maxEnd) {
-  const hdr = Buffer.allocUnsafe(16);
-  if (fs.readSync(fd, hdr, 0, 13, startOffset) < 13) return null;
-  const ver = hdr.toString('ascii', 0, 6);
-  if (ver !== 'GIF87a' && ver !== 'GIF89a') return null;
-  const maxGif = Math.min(maxEnd, startOffset + 25 * 1024 * 1024);
-  const trailer = Buffer.from([0x00, 0x3b]);
-  const hit = findMarkerInStream(fd, startOffset + 13, maxGif - (startOffset + 13), maxGif, trailer);
-  if (hit !== -1) {
-    return { size: hit + 2 - startOffset, truncated: false };
-  }
-  return { size: Math.min(2 * 1024 * 1024, maxGif - startOffset), truncated: true };
-}
-
-function measureSqliteFromFd(fd, startOffset, maxEnd) {
-  const hdr = Buffer.allocUnsafe(36);
-  if (fs.readSync(fd, hdr, 0, 36, startOffset) < 36) return null;
-  let pageSize = hdr.readUInt16BE(16);
-  if (pageSize === 1) pageSize = 65536;
-  const pageCount = hdr.readUInt32BE(28);
-  if (pageSize < 512 || (pageSize & (pageSize - 1)) !== 0 || pageCount === 0) return null;
-  const decl = pageSize * pageCount;
-  const avail = maxEnd - startOffset;
-  return { size: Math.min(decl, avail), truncated: decl > avail };
 }
 
 // Discover MBR + GPT partitions and probe NTFS / FAT32 / exFAT / BitLocker boot sectors
@@ -547,91 +441,11 @@ function detectVolumesFromDisk(fd, limitBytes, sectorSizeHint) {
     : detectSectorSizeSync(fd);
 
   const inspectBoot = (startByte, totalBytesFromTable, detectedSecSize = sectorSize) => {
-    if (seenStarts.has(startByte) || startByte < 0 || startByte + 512 > limitBytes) return;
-    const boot = Buffer.allocUnsafe(512);
-    try {
-      if (readAlignedSync(fd, boot, 0, 512, startByte, detectedSecSize) < 512) return;
-    } catch {
-      return;
-    }
-    if (boot[510] !== 0x55 || boot[511] !== 0xaa) return;
-
-    const oem = boot.toString('ascii', 3, 11);
-    if (oem === '-FVE-FS-') {
+    if (seenStarts.has(startByte)) return;
+    const vol = inspectVolumeBootAtOffset(fd, limitBytes, sectorSize, startByte, totalBytesFromTable, detectedSecSize);
+    if (vol) {
       seenStarts.add(startByte);
-      volumes.push({
-        fsType: 'bitlocker',
-        volStart: startByte,
-        volEnd: Math.min(limitBytes, startByte + totalBytesFromTable),
-        clusterBytes: 4096,
-        sectorSize: detectedSecSize,
-      });
-      return;
-    }
-
-    if (oem === 'NTFS    ') {
-      const bps = boot.readUInt16LE(11);
-      const validBps = [512, 1024, 2048, 4096].includes(bps) ? bps : detectedSecSize;
-      const spc = boot[13] || 8;
-      const clusterBytes = Math.max(512, validBps * spc);
-      const rawMft = boot.readInt8(64);
-      const mftRecSize =
-        rawMft < 0
-          ? 1 << Math.min(12, Math.max(9, -rawMft))
-          : Math.max(512, Math.min(4096, (rawMft || 1) * clusterBytes));
-      const totalSectors = Number(boot.readBigUInt64LE(40));
-      const ntfsTotalBytes =
-        Number.isFinite(totalSectors) && totalSectors > 0 ? totalSectors * validBps : totalBytesFromTable;
-      seenStarts.add(startByte);
-      volumes.push({
-        fsType: 'ntfs',
-        volStart: startByte,
-        volEnd: Math.min(limitBytes, startByte + Math.max(totalBytesFromTable || 0, ntfsTotalBytes || 0)),
-        clusterBytes,
-        sectorSize: Math.max(detectedSecSize, validBps),
-        bps: validBps,
-        mftRecSize,
-      });
-      return;
-    }
-
-    if (oem === 'EXFAT   ') {
-      const bpsShift = boot[108] >= 9 && boot[108] <= 12 ? boot[108] : 9;
-      const spcShift = boot[109] <= 25 ? boot[109] : 3;
-      const bps = 1 << bpsShift;
-      const spc = 1 << spcShift;
-      const clusterBytes = bps * spc;
-      const heapOffset = startByte + boot.readUInt32LE(88) * bps;
-      const rootCluster = boot.readUInt32LE(96) || 4;
-      const rootDirOffset = heapOffset + (rootCluster - 2) * clusterBytes;
-      seenStarts.add(startByte);
-      volumes.push({
-        fsType: 'exfat',
-        volStart: startByte,
-        volEnd: Math.min(limitBytes, startByte + totalBytesFromTable),
-        clusterBytes,
-        sectorSize: Math.max(detectedSecSize, bps),
-        heapOffset,
-        rootDirOffset,
-        bootBuf: boot,
-      });
-      return;
-    }
-
-    const bps = boot.readUInt16LE(11);
-    const spc = boot[13];
-    const fatSz16 = boot.readUInt16LE(22);
-    const sig32 = boot.toString('ascii', 82, 90).trim();
-    if ([512, 1024, 2048, 4096].includes(bps) && spc > 0 && fatSz16 === 0 && sig32.startsWith('FAT32')) {
-      seenStarts.add(startByte);
-      volumes.push({
-        fsType: 'fat32',
-        volStart: startByte,
-        volEnd: Math.min(limitBytes, startByte + totalBytesFromTable),
-        clusterBytes: bps * spc,
-        sectorSize: Math.max(detectedSecSize, bps),
-        bootBuf: boot,
-      });
+      volumes.push(vol);
     }
   };
 
@@ -704,9 +518,10 @@ function detectVolumesFromDisk(fd, limitBytes, sectorSizeHint) {
 }
 
 /**
- * Full-disk / streaming-image lost partition boot-sector hunter (#24).
- * Probes common MBR/GPT sector alignments (LBA 63, 128, 2048, 4096, etc.) and MiB boundaries
- * across the entire disk so unlisted partitions past 1 MiB (e.g. LBA 2048 on 512B/4K disks) are found.
+ * Bounded lost-partition boot-sector hunter.
+ * Scans every sector up to 32 MiB; on larger drives (> 32 MiB), probes common MBR/GPT alignments
+ * (LBA 34, 63, 64, ..., 65536), 64 KiB offsets up to 32 MiB, and sampled MiB boundaries up to maxScanBytes,
+ * emitting explicit gap/cap warnings whenever stride sampling (> 1 MiB) or the GiB cap leaves gaps.
  */
 function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes = 256 * 1024 * 1024 * 1024) {
   const sectorSize = sectorSizeHint ? normalizeSectorSize(sectorSizeHint) : detectSectorSizeSync(fd);
@@ -721,7 +536,7 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
       return null;
     }
     if (off + rawSizeBytes > cap) {
-      warnings.push(`${label} @ ${off} declares ${rawSizeBytes} B exceeding image bounds (${cap} B); clamped.`);
+      warnings.push(`${label} @ ${off} declares ${rawSizeBytes} B exceeding scan limit (${cap} B); clamped.`);
       return Math.max(sectorSize, cap - off);
     }
     return rawSizeBytes;
@@ -897,36 +712,56 @@ function scanLostPartitionsFromFd(fd, limitBytes, sectorSizeHint, maxScanBytes =
     inspectCandidate(v.volStart, v.volStart === 0 ? 'Volume Root' : 'Partition Table');
   }
 
-  // Probe well-known alignment LBAs across 512B and native sector sizes (LBA 63, 128, 2048, etc.)
-  const commonLbas = [63, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+  // Probe well-known alignment LBAs across 512B and native sector sizes (LBA 34 GPT, 63, 128, 2048, etc.)
+  const commonLbas = [34, 63, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
   for (const unit of sectorSize === 512 ? [512] : [512, sectorSize]) {
     for (const lba of commonLbas) {
       inspectCandidate(lba * unit, `LBA ${lba}`);
     }
   }
 
+  let strideMib = 1;
   if (cap <= 32 * 1024 * 1024) {
-    // Full sector-granularity scan on small images/partitions (<= 32 MiB) so arbitrary LBAs (e.g. LBA 5000) are never missed
+    // Full sector-granularity scan on small images/partitions (<= 32 MiB) so arbitrary LBAs are never missed
     for (let off = sectorSize; off + 512 <= cap; off += sectorSize) {
       inspectCandidate(off, `LBA ${Math.floor(off / sectorSize)}`);
     }
   } else {
-    // Probe 64 KiB alignments up to 32 MiB and MiB-aligned boundaries across large drives
+    // Probe 64 KiB alignments up to 32 MiB and MiB-boundary positions up to cap
     const step64k = 65536;
     for (let off = step64k; off < Math.min(cap, 32 * 1024 * 1024); off += step64k) {
       inspectCandidate(off, `LBA ${Math.floor(off / sectorSize)}`);
     }
     const mib = 1024 * 1024;
     const totalMibs = Math.floor(cap / mib);
-    const strideMib = totalMibs <= 2048 ? 1 : Math.max(1, Math.floor(totalMibs / 2048));
+    strideMib = totalMibs <= 2048 ? 1 : Math.max(1, Math.floor(totalMibs / 2048));
+    let probedMibs = 0;
     for (let m = 1; m <= totalMibs; m += strideMib) {
+      probedMibs++;
       inspectCandidate(m * mib, `MiB ${m}`);
     }
+    if (strideMib > 1) {
+      const mibPct = totalMibs > 0 ? ((probedMibs / totalMibs) * 100).toFixed(2) : '0';
+      warnings.push(
+        `Lost-partition search sampled every ${strideMib} MiB above 32 MiB (${probedMibs.toLocaleString()} of ${totalMibs.toLocaleString()} MiB boundaries, ${mibPct}% of MiB offsets); unaligned or between-stride lost partitions beyond 32 MiB may not be detected.`,
+      );
+    }
+  }
+
+  if (limitBytes > maxScanBytes) {
+    const capGib = (maxScanBytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, '');
+    const totalGib = (limitBytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, '');
+    const coveredPct = ((cap / limitBytes) * 100).toFixed(1);
+    warnings.push(
+      `Lost-partition search stopped at ${capGib} GiB (${coveredPct}% of ${totalGib} GiB drive). Partitions starting beyond ${capGib} GiB were not probed.`,
+    );
   }
 
   Object.defineProperties(found, {
     warnings: { value: warnings, enumerable: false },
     sectorSize: { value: sectorSize, enumerable: false },
+    strideMib: { value: strideMib, enumerable: false },
+    capBytes: { value: cap, enumerable: false },
   });
   return found;
 }
@@ -2524,6 +2359,7 @@ async function scanVssSnapshotsForPrefix(relPrefix, existingPathsSet, outList, m
   const plat = options.platform || process.platform;
   if (plat !== 'win32' || outList.length >= maxFiles) return;
   const runPsFn = options.runPowerShellJsonFn || runPowerShellJson;
+  const warnings = Array.isArray(options.warnings) ? options.warnings : [];
   const shadows = await runPsFn(
     'Get-CimInstance Win32_ShadowCopy -ErrorAction SilentlyContinue | Select-Object DeviceObject,VolumeName,InstallDate | ConvertTo-Json -Compress',
   );
@@ -2544,6 +2380,12 @@ async function scanVssSnapshotsForPrefix(relPrefix, existingPathsSet, outList, m
       })
     : shadows;
 
+  if (scopedShadows.length > 3) {
+    warnings.push(
+      `Shadow Copy lookup inspected the newest 3 of ${scopedShadows.length} Volume Shadow Copies; older snapshots were omitted.`,
+    );
+  }
+
   // Sort oldest -> newest, then take newest 3 and inspect newest-first
   const recentShadows = [...scopedShadows]
     .sort((a, b) => String(a?.InstallDate || '').localeCompare(String(b?.InstallDate || '')))
@@ -2552,20 +2394,36 @@ async function scanVssSnapshotsForPrefix(relPrefix, existingPathsSet, outList, m
 
   const walkFn = options.walkFolderEntriesFn || walkFolderEntries;
   const recycleFn = options.scanRecycleDirFn || scanRecycleDir;
+  let hitVssTotalCap = false;
 
   for (const sh of recentShadows) {
-    if (outList.length >= maxFiles || !sh?.DeviceObject) continue;
+    if (!sh?.DeviceObject) continue;
+    if (outList.length >= maxFiles) {
+      hitVssTotalCap = true;
+      break;
+    }
     const baseObj = String(sh.DeviceObject).replace(/\\+$/, '');
     const targetDir = relPrefix ? `${baseObj}\\${relPrefix}` : `${baseObj}\\`;
     const volKey = String(sh.VolumeName || '').replace(/\\+$/, '').toLowerCase();
     const resolvedLetter = volLetterByGuid.get(volKey) || options.driveLetter || '';
     const temp = [];
+    const perSnapStats = { truncated: false };
+    const perSnapLimit = Math.min(options.isRecycleBin ? 800 : 600, maxFiles - outList.length);
     if (options.isRecycleBin) {
-      recycleFn(targetDir, temp, Math.min(800, maxFiles - outList.length), options.preferredSid || null);
+      recycleFn(targetDir, temp, perSnapLimit, options.preferredSid || null, perSnapStats);
     } else {
-      walkFn(targetDir, temp, Math.min(600, maxFiles - outList.length), null, '');
+      walkFn(targetDir, temp, perSnapLimit, null, '', perSnapStats);
+    }
+    if (perSnapStats.truncated) {
+      warnings.push(
+        `Shadow Copy scan in ${sh.DeviceObject} stopped at the ${perSnapLimit.toLocaleString()} item snapshot cap; additional historical files may exist.`,
+      );
     }
     for (const item of temp) {
+      if (outList.length >= maxFiles) {
+        hitVssTotalCap = true;
+        break;
+      }
       if (item.filename && item.filename.toLowerCase() === 'desktop.ini') continue;
       const itemRel = String(item.relPath || item.filename).replace(/^\\+/, '');
       const fullNormRel = relPrefix ? `${relPrefix.replace(/\\+$/, '')}\\${itemRel}` : itemRel;
@@ -2595,6 +2453,11 @@ async function scanVssSnapshotsForPrefix(relPrefix, existingPathsSet, outList, m
       }
       outList.push(item);
     }
+  }
+  if (hitVssTotalCap) {
+    warnings.push(
+      `Shadow Copy combined results stopped at the ${maxFiles.toLocaleString()} entry cap; additional VSS items were omitted.`,
+    );
   }
 }
 
@@ -2678,25 +2541,35 @@ async function huntDeletedInBackingDrive(backing, isRecycleBin, maxEntries = 200
     }
 
     if (isRecycleBin) {
-      const filtered = filterAndTagEmptiedRecycleEntriesCjs(candidates, {
+      const allFiltered = filterAndTagEmptiedRecycleEntriesCjs(candidates, {
         driveLetter: backing.driveLetter || '',
-      }).slice(0, maxEntries);
+      });
+      if (allFiltered.length > maxEntries) {
+        warnings.push(
+          `Emptied Recycle Bin lookup on ${backing.driveLetter || 'backing drive'} stopped at the ${maxEntries.toLocaleString()} entry cap (${allFiltered.length.toLocaleString()} found); remaining entries were omitted.`,
+        );
+      }
+      const filtered = allFiltered.slice(0, maxEntries);
       return { status: warnings.length > 0 ? 'partial' : 'scanned', entries: filtered, warnings };
     }
 
     const normPrefix = (backing.relPrefix || '').toLowerCase().replace(/^\\+|\\+$/g, '');
     const filtered = [];
+    let exceededDeletedCap = false;
     for (const item of candidates) {
-      if (filtered.length >= maxEntries) break;
       const itemPath = String(item.originalPath || '').toLowerCase().replace(/^\\+|\\+$/g, '');
-      if (normPrefix) {
-        // Require strict directory boundary match instead of loose substring (#14)
-        if (itemPath === normPrefix || itemPath.startsWith(`${normPrefix}\\`)) {
-          filtered.push(item);
-        }
-      } else {
-        filtered.push(item);
+      const matches = !normPrefix || itemPath === normPrefix || itemPath.startsWith(`${normPrefix}\\`);
+      if (!matches) continue;
+      if (filtered.length >= maxEntries) {
+        exceededDeletedCap = true;
+        break;
       }
+      filtered.push(item);
+    }
+    if (exceededDeletedCap) {
+      warnings.push(
+        `Deleted folder lookup reached the ${maxEntries.toLocaleString()} entry cap; additional deleted matches on ${backing.driveLetter || 'the drive'} were omitted.`,
+      );
     }
     return { status: warnings.length > 0 ? 'partial' : 'scanned', entries: filtered, warnings };
   } catch (err) {
@@ -3784,9 +3657,14 @@ if (app && typeof app.whenReady === 'function') {
     async function scanLocationAndDeleted(targetPath) {
       const out = [];
       const existingSet = new Set();
+      const warnings = [];
+      const walkStats = { truncated: false };
 
       if (targetPath) {
-        walkFolderEntries(targetPath, out, 25000);
+        walkFolderEntries(targetPath, out, 25000, null, '', walkStats);
+        if (walkStats.truncated) {
+          warnings.push('Live folder listing stopped at the 25,000 file cap; additional files inside this folder were omitted.');
+        }
         for (const item of out) {
           existingSet.add(`${String(item.relPath || item.filename).toLowerCase()}|${item.size}`);
         }
@@ -3794,7 +3672,6 @@ if (app && typeof app.whenReady === 'function') {
 
       let deletedLookupStatus = 'unsupported';
       let backingDrive;
-      const warnings = [];
       if (process.platform === 'win32') {
         const probePath = targetPath || `${process.env.SystemDrive || 'C:'}\\`;
         const [backing, volLetterByGuid] = await Promise.all([
@@ -3806,6 +3683,7 @@ if (app && typeof app.whenReady === 'function') {
           await scanVssSnapshotsForPrefix(backing.relPrefix, existingSet, out, 5000, {
             driveLetter: backing.driveLetter,
             volLetterByGuid,
+            warnings,
           });
           const delRes = await huntDeletedInBackingDrive(backing, false, 10000);
           deletedLookupStatus = delRes.status;
@@ -3854,6 +3732,7 @@ if (app && typeof app.whenReady === 'function') {
         getVolLetterByGuidMap(),
       ]);
 
+      const warnings = [];
       const rootSet = new Set();
       for (const v of volsPs) {
         if (v && v.DriveLetter) rootSet.add(`${String(v.DriveLetter).trim().toUpperCase()}:\\`);
@@ -3865,8 +3744,12 @@ if (app && typeof app.whenReady === 'function') {
         rootSet.add(`${(process.env.SystemDrive || 'C:').replace(/:$/, '')}:\\`);
       }
 
+      const recycleStats = { truncated: false };
       for (const rootDir of rootSet) {
-        scanRecycleDir(path.join(rootDir, '$Recycle.Bin'), out, 25000, currentSid);
+        scanRecycleDir(path.join(rootDir, '$Recycle.Bin'), out, 25000, currentSid, recycleStats);
+      }
+      if (recycleStats.truncated) {
+        warnings.push('Live $Recycle.Bin listing stopped at the 25,000 item cap; additional recycled entries were omitted.');
       }
       for (const item of out) {
         existingLiveOrVssKeys.add(`${String(item.originalPath || item.filename).toLowerCase()}|${item.size}`);
@@ -3877,6 +3760,7 @@ if (app && typeof app.whenReady === 'function') {
         isRecycleBin: true,
         preferredSid: currentSid,
         volLetterByGuid,
+        warnings,
       });
       const vssCount = out.length - liveCount;
 
@@ -3891,12 +3775,14 @@ if (app && typeof app.whenReady === 'function') {
 
       const scannedVolumes = [];
       const needsAdminVolumes = [];
-      const warnings = [];
       const seenEmptiedKeys = new Set();
       let emptiedCount = 0;
 
       for (const vol of ntfsPlan) {
-        if (emptiedCount >= 10000) break;
+        if (emptiedCount >= 10000) {
+          warnings.push('Emptied Recycle Bin lookup stopped at the 10,000 entry cap; remaining volumes were skipped.');
+          break;
+        }
         const res = await huntDeletedInBackingDrive(
           {
             driveLetter: vol.driveLetter,
@@ -4211,8 +4097,32 @@ async function startDriveScanHandlerImpl(
     step = Math.max(sectorSize, Math.floor(blockSize / sectorSize) * sectorSize);
     volumes = detectVolumesFromDisk(fd, limitBytes, sectorSize);
 
-    // Stage 1: Async Yielding Filesystem Metadata Scan
+    // Also include unmapped lost NTFS/FAT32/exFAT/BitLocker partitions discovered by boot-sector search (#1)
     if (startPhase !== 'deep' && resumeOffset === 0 && !state.cancelled) {
+      const lostPartitions = scanLostPartitionsFromFd(fd, limitBytes, sectorSize);
+      if (lostPartitions.warnings?.length) {
+        for (const w of lostPartitions.warnings) {
+          if (!scanWarnings.includes(w)) scanWarnings.push(w);
+        }
+      }
+      const knownVolStarts = new Set(volumes.map((v) => v.volStart));
+      for (const lp of lostPartitions) {
+        if (knownVolStarts.has(lp.startOffset)) continue;
+        const recoveredVol = inspectVolumeBootAtOffset(
+          fd,
+          limitBytes,
+          sectorSize,
+          lp.startOffset,
+          lp.sizeBytes,
+          lp.sectorSize || sectorSize,
+        );
+        if (recoveredVol) {
+          recoveredVol.isLostPartition = true;
+          knownVolStarts.add(lp.startOffset);
+          volumes.push(recoveredVol);
+        }
+      }
+
       sendEvent('win:drive-scan-progress', {
         scanId,
         currentBytes: 0,
@@ -4563,6 +4473,7 @@ async function startDriveScanHandlerImpl(
   }
 
   // Stage 2B: Non-contiguous / interleaved video frame reassembly across unallocated clusters
+  // Preserves intact originals and emits stitched candidates separately (#2)
   if (!state.cancelled && results.length > 0) {
     const stitched = stitchFragmentedVideosFromFdCjs(
       devicePath,
@@ -4571,8 +4482,18 @@ async function startDriveScanHandlerImpl(
       Math.max(step, 4096),
     );
     if (stitched.length > 0) {
-      foundBytes = results.reduce((s, r) => s + (r.size || 0), 0);
-      sendEvent('win:drive-scan-batch', { scanId, entries: stitched });
+      const existingResultIds = new Set(results.map((r) => r.id));
+      const freshStitched = [];
+      for (const sItem of stitched) {
+        if (existingResultIds.has(sItem.id)) continue;
+        existingResultIds.add(sItem.id);
+        results.push(sItem);
+        freshStitched.push(sItem);
+      }
+      if (freshStitched.length > 0) {
+        foundBytes = results.reduce((s, r) => s + (r.size || 0), 0);
+        sendEvent('win:drive-scan-batch', { scanId, entries: freshStitched });
+      }
     }
   }
 
@@ -4708,6 +4629,7 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
   let partialCount = 0;
   let repairedCount = 0;
   let originalKeptCount = 0;
+  let estimatedSizeCount = 0;
   const failures = [];
   const reportLines = [];
   const createdDirs = new Set();
@@ -4841,14 +4763,17 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
         fs.renameSync(partialPath, destPath);
         savedCount++;
         const finalSize = fs.statSync(destPath).size;
+        if (item.sizeEstimated) estimatedSizeCount++;
+        const rowStatus = item.sizeEstimated ? 'OK_ESTIMATED_SIZE' : 'OK';
         const rawFlags = [
           didRepair ? 'REPAIRED_FROM_VERIFIED_SRC' : null,
+          item.sizeEstimated ? 'ESTIMATED_CARVE_SIZE' : null,
           item.ntfsEncrypted ? 'RAW_EFS_ENCRYPTED' : null,
           item.ntfsCompressed ? 'RAW_NTFS_COMPRESSED' : null,
         ]
           .filter(Boolean)
           .join(';');
-        reportLines.push(`OK\t${finalSize}\t${crcStatus}${rawFlags ? `;${rawFlags}` : ''}\t${correctedName}\t${destPath}`);
+        reportLines.push(`${rowStatus}\t${finalSize}\t${crcStatus}${rawFlags ? `;${rawFlags}` : ''}\t${correctedName}\t${destPath}`);
       } catch (err) {
         if (pendingOrigBackup) {
           try { if (fs.existsSync(pendingOrigBackup)) fs.unlinkSync(pendingOrigBackup); } catch { /* ignore */ }
@@ -5063,9 +4988,18 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
       committed = true;
       savedCount++;
       const finalSize = fs.statSync(destPath).size;
-      const rowStatus = badSectors > 0 ? 'PARTIAL_BAD_SECTORS' : 'OK';
+      if (item.sizeEstimated) estimatedSizeCount++;
+      const rowStatus =
+        badSectors > 0
+          ? item.sizeEstimated
+            ? 'PARTIAL_BAD_SECTORS_ESTIMATED_SIZE'
+            : 'PARTIAL_BAD_SECTORS'
+          : item.sizeEstimated
+            ? 'OK_ESTIMATED_SIZE'
+            : 'OK';
       const extraFlags = [
         didRepair ? 'REPAIRED_FROM_VERIFIED_SRC' : null,
+        item.sizeEstimated ? 'ESTIMATED_CARVE_SIZE' : null,
         badSectors > 0 ? `BAD_SECTORS:${badSectors}` : null,
         item.ntfsEncrypted ? 'RAW_EFS_ENCRYPTED' : null,
         item.ntfsCompressed ? 'RAW_NTFS_COMPRESSED' : null,
@@ -5104,7 +5038,7 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
       'Disk & Partition Recovery Explorer — Audit Report',
       `Generated: ${new Date().toISOString()}`,
       `Destination: ${targetRoot}`,
-      `Saved: ${savedCount}${partialCount > 0 ? ` (${partialCount} with bad-sector zero-fill)` : ''} | 64 KiB Header CRC-Verified: ${verifiedCount} | Repaired: ${repairedCount}${originalKeptCount > 0 ? ` (Originals Kept: ${originalKeptCount})` : ''} | Warnings/Failures: ${failures.length}`,
+      `Saved: ${savedCount}${partialCount > 0 ? ` (${partialCount} with bad-sector zero-fill)` : ''}${estimatedSizeCount > 0 ? ` (${estimatedSizeCount} estimated-size carve${estimatedSizeCount === 1 ? '' : 's'})` : ''} | 64 KiB Header CRC-Verified: ${verifiedCount} | Repaired: ${repairedCount}${originalKeptCount > 0 ? ` (Originals Kept: ${originalKeptCount})` : ''} | Warnings/Failures: ${failures.length}`,
       '',
       'STATUS\tSIZE_BYTES\t64K_HEAD_CRC_VERIFICATION\tFILENAME\tSAVED_PATH',
       ...reportLines,
@@ -5164,6 +5098,7 @@ module.exports = {
   huntDeletedInBackingDrive,
   scanVssSnapshotsForPrefix,
   walkFolderEntries,
+  scanRecycleDir,
   parseRecycleIFileBuffer,
   buildBitLockerUnlockSpec,
   checkSameSourcePaths,

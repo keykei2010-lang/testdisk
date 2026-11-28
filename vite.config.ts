@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -5,12 +7,25 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(({ mode }) => {
   const isElectron = mode === 'electron';
+  let resolvedOutDir = 'dist';
 
   return {
     base: isElectron ? './' : '/',
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'exclude-aistudio-assets',
+        configResolved(config) {
+          resolvedOutDir = config.build.outDir || 'dist';
+        },
+        closeBundle() {
+          const aistudioOut = path.resolve(resolvedOutDir, 'assets', 'aistudio');
+          if (fs.existsSync(aistudioOut)) {
+            fs.rmSync(aistudioOut, { recursive: true, force: true });
+          }
+        },
+      },
       VitePWA({
         disable: isElectron,
         registerType: 'autoUpdate',
@@ -49,6 +64,7 @@ export default defineConfig(({ mode }) => {
               },
               workbox: {
                 globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+                globIgnores: ['**/assets/aistudio/**'],
                 runtimeCaching: [
                   {
                     urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

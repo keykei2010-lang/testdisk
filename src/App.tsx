@@ -1382,6 +1382,7 @@ export const App: React.FC = () => {
     const bridge = getDesktopBridge();
     setLoadError(null);
     setMbrActionNotice(null);
+    setScanWarnings([]);
     if (!bridge) {
       setRecycleTargetMode(false);
       folderInputRef.current?.click();
@@ -1391,6 +1392,9 @@ export const App: React.FC = () => {
       const folderPath = await bridge.pickFolder();
       if (!folderPath) return;
       const res = await bridge.scanFolder(folderPath);
+      if (res.warnings && res.warnings.length > 0) {
+        setScanWarnings(Array.from(new Set(res.warnings)));
+      }
       const mapped = res.entries.map((e) => mapNativeEntryToExplorerItem(e));
       if (!diskName) setDiskName(folderPath);
       setLocationItems((prev) => [
@@ -1424,6 +1428,7 @@ export const App: React.FC = () => {
     const bridge = getDesktopBridge();
     setLoadError(null);
     setMbrActionNotice(null);
+    setScanWarnings([]);
     if (!bridge) {
       setRecycleTargetMode(false);
       folderInputRef.current?.click();
@@ -1431,6 +1436,9 @@ export const App: React.FC = () => {
     }
     try {
       const res = await bridge.scanDesktop();
+      if (res.warnings && res.warnings.length > 0) {
+        setScanWarnings(Array.from(new Set(res.warnings)));
+      }
       const mapped = res.entries.map((e) => mapNativeEntryToExplorerItem(e));
       if (!diskName) setDiskName(res.path || 'Desktop');
       setLocationItems((prev) => [
@@ -1464,6 +1472,7 @@ export const App: React.FC = () => {
     const bridge = getDesktopBridge();
     setLoadError(null);
     setMbrActionNotice(null);
+    setScanWarnings([]);
     if (!bridge) {
       setRecycleTargetMode(true);
       folderInputRef.current?.click();
@@ -1471,6 +1480,9 @@ export const App: React.FC = () => {
     }
     try {
       const res = await bridge.scanRecycleBin();
+      if (res.warnings && res.warnings.length > 0) {
+        setScanWarnings(Array.from(new Set(res.warnings)));
+      }
       const mapped = res.entries.map((e) => mapNativeEntryToExplorerItem(e));
       if (!diskName) setDiskName('Recycle Bin ($Recycle.Bin)');
       setLocationItems((prev) => [
@@ -1989,6 +2001,7 @@ export const App: React.FC = () => {
             discoveryCrc32: item.discoveryCrc32,
             ntfsCompressed: item.ntfsCompressed,
             ntfsEncrypted: item.ntfsEncrypted,
+            sizeEstimated: item.sizeEstimated,
             extension: item.extension,
             repairIfTruncated:
               !item.repaired &&

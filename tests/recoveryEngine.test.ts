@@ -34,6 +34,7 @@ import {
   parseH264SpsDimensions,
   rebuildMp4WithMoov,
 } from '../src/engine/mp4Repair';
+import { stitchFragmentedVideosInBuffer } from '../src/engine/videoCarver';
 
 test('sample disk analyzes MBR + lost NTFS partition + FAT32 LFN + nested NTFS path', () => {
   const sample = buildSampleDiskImage();
@@ -1295,8 +1296,10 @@ test('non-contiguous / interleaved MP4 fragments interrupted by JPEG photo are s
   const carvedJpg = carved.find((c) => c.extension === 'jpg');
   assert.ok(carvedJpg, 'Expected interleaved JPEG to still be carved');
 
-  const stitchedMp4 = carved.find((c) => c.extension === 'mp4');
-  assert.ok(stitchedMp4, 'Expected MP4 to be carved & stitched');
+  const origMp4 = carved.find((c) => c.extension === 'mp4' && !c.id.endsWith('-stitched'));
+  assert.ok(origMp4, 'Expected original MP4 entry to remain intact');
+  const stitchedMp4 = carved.find((c) => c.extension === 'mp4' && c.id.endsWith('-stitched'));
+  assert.ok(stitchedMp4, 'Expected separate extra stitched MP4 candidate');
   assert.ok(stitchedMp4.runs && stitchedMp4.runs.length >= 2, 'Expected >=2 extent runs after stitching');
   assert.equal(stitchedMp4.status, 'OK');
   assert.ok(inspectMp4Health(stitchedMp4.data).hasMoov, 'Expected rebuilt playable moov atom');
@@ -1337,6 +1340,9 @@ test('non-contiguous / interleaved MP4 fragments interrupted by JPEG photo are s
     ];
     const stitchedCjs = stitchFragmentedVideosFromFdCjs(imgPath, cjsEntries, disk.length, 512);
     assert.equal(stitchedCjs.length, 1);
+    assert.equal(stitchedCjs[0].id, 'drv-512-mp4-stitched');
+    assert.equal(cjsEntries[0].size, 1024, 'Original CJS entry must not be mutated in-place');
+    assert.equal(cjsEntries[0].runs, undefined, 'Original CJS entry runs must remain untouched');
     assert.ok(Array.isArray(stitchedCjs[0].runs) && stitchedCjs[0].runs.length >= 2);
 
     return runFidentifyPaths([unkPath]).then((idMap: Record<string, string>) => {
@@ -1412,6 +1418,7 @@ test('audit fixes: multi-byte UTF-8 text not corrupted, RTF brace repair, OST vs
     ];
     const stitched = stitchFragmentedVideosFromFdCjs(imgPath, entries, disk.length, 512);
     assert.equal(stitched.length, 1);
+    assert.equal(entries[0].discoveryCrc32, oldContigCrc, 'Original entry discoveryCrc32 must remain intact');
     const stitchedRuns = stitched[0].runs as Array<{ offset: number; length: number }>;
     const assembled = Buffer.concat(stitchedRuns.map((r) => disk.subarray(r.offset, r.offset + r.length)));
     assert.equal(stitched[0].discoveryCrc32, computeCrc32(new Uint8Array(assembled.subarray(0, 65536))));
@@ -2824,12 +2831,155 @@ test('latest audit fixes: preview-only PSD/OLE2 stays unrepaired, clean JSON/ZIP
   }
 });
 
+test('audit regression fixes #1-#4: intact MP4 preservation, lost-partition warnings, sizeEstimated audit flags, and listing caps', async () => {
+  const req = createRequire(import.meta.url);
+  const { stitchFragmentedVideosFromFdCjs } = req('../electron/mediaRepairCjs.cjs');
+  const {
+    scanLostPartitionsFromFd,
+    recoverFilesImpl,
+    walkFolderEntries,
+    scanVssSnapshotsForPrefix,
+  } = req('../electron/main.cjs');
 
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td_audit_452f6b5_'));
+  try {
+    // #2: Intact MP4 with black/zero-filled mdat frames + trailing moov must NOT be altered in TS or CJS
+    const disk = new Uint8Array(8192);
+    const ftyp = new Uint8Array([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0]);
+    const mdat = new Uint8Array(1536); // >94% zero-filled payload inside valid bounded mdat
+    new DataView(mdat.buffer).setUint32(0, 1536, false);
+    mdat[4] = 0x6d; mdat[5] = 0x64; mdat[6] = 0x61; mdat[7] = 0x74; // mdat
+    const moov = new Uint8Array(512);
+    new DataView(moov.buffer).setUint32(0, 512, false);
+    moov[4] = 0x6d; moov[5] = 0x6f; moov[6] = 0x6f; moov[7] = 0x76; // moov
+    const trailingVid = new Uint8Array([0, 0, 0, 6, 0x65, 0x88, 0x84, 0x21, 0xb0, 0x01, 0xff, 0xf1, 0x50, 0x80]);
 
+    disk.set(ftyp, 512);
+    disk.set(mdat, 512 + ftyp.length);
+    disk.set(moov, 512 + ftyp.length + mdat.length);
+    disk.set(trailingVid, 4096);
 
+    const carvedIntact = stitchFragmentedVideosInBuffer(disk, [
+      {
+        id: 'intact-mp4',
+        filename: 'clean_clip.mp4',
+        extension: 'mp4',
+        family: 'Video',
+        mimeType: 'video/mp4',
+        description: 'MP4 Video',
+        offset: 512,
+        sector: 1,
+        size: ftyp.length + mdat.length + moov.length,
+        calculatedSize: ftyp.length + mdat.length + moov.length,
+        status: 'OK',
+        data: disk.slice(512, 512 + ftyp.length + mdat.length + moov.length),
+        metadata: {},
+      },
+    ]);
+    assert.equal(carvedIntact.length, 1);
+    assert.equal(carvedIntact[0].id, 'intact-mp4');
+    assert.equal(carvedIntact[0].runs, undefined);
 
+    const diskPath = path.join(tmpDir, 'intact_zero_mdat.img');
+    fs.writeFileSync(diskPath, disk);
+    const intactOrigCrc = computeCrc32(disk.slice(512, 512 + ftyp.length + mdat.length + moov.length));
+    const cjsIntact = [
+      {
+        id: 'cjs-intact-mp4',
+        filename: 'clean_clip.mp4',
+        extensionHint: 'mp4',
+        sourceKind: 'carved',
+        offset: 512,
+        size: ftyp.length + mdat.length + moov.length,
+        truncated: false,
+        status: 'OK',
+        discoveryCrc32: intactOrigCrc,
+      },
+    ];
+    const stitchedIntactCjs = stitchFragmentedVideosFromFdCjs(diskPath, cjsIntact, disk.length, 512);
+    assert.equal(stitchedIntactCjs.length, 0);
+    assert.equal(cjsIntact[0].discoveryCrc32, intactOrigCrc);
 
+    // #1: scanLostPartitionsFromFd warns on both MiB stride sampling (> 2048 MiB) and maxScanBytes truncation
+    const smallImg = path.join(tmpDir, 'small_sparse.img');
+    fs.writeFileSync(smallImg, Buffer.alloc(4096));
+    const fd = fs.openSync(smallImg, 'r');
+    try {
+      const virtual8G = 8192 * 1024 * 1024; // 8 GiB
+      const lostRes = scanLostPartitionsFromFd(fd, virtual8G, 512, 6144 * 1024 * 1024); // cap @ 6 GiB (< 8 GiB) & stride = 3 MiB
+      assert.ok(
+        lostRes.warnings.some((w: string) => /sampled every \d+ MiB above 32 MiB/i.test(w)),
+        `Expected stride sampling warning, got: ${JSON.stringify(lostRes.warnings)}`,
+      );
+      assert.ok(
+        lostRes.warnings.some((w: string) => /stopped at 6 GiB/i.test(w)),
+        `Expected GiB cap warning, got: ${JSON.stringify(lostRes.warnings)}`,
+      );
+    } finally {
+      fs.closeSync(fd);
+    }
 
+    // #3: recoverFilesImpl records OK_ESTIMATED_SIZE + ESTIMATED_CARVE_SIZE in Recovery-Audit-Report.txt
+    const exportDir = path.join(tmpDir, 'exported');
+    fs.mkdirSync(exportDir, { recursive: true });
+    const pdfPayload = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n');
+    const recRes = await recoverFilesImpl({
+      targetRoot: exportDir,
+      items: [
+        {
+          filename: 'estimated_doc.pdf',
+          folder: 'Documents',
+          sourceKind: 'memory',
+          offset: 0,
+          size: pdfPayload.length,
+          discoveryCrc32: computeCrc32(new Uint8Array(pdfPayload)),
+          sizeEstimated: true,
+          memoryBytes: new Uint8Array(pdfPayload),
+          extension: 'pdf',
+          repairIfTruncated: false,
+        },
+      ],
+    });
+    assert.equal(recRes.savedCount, 1);
+    assert.ok(recRes.reportPath && fs.existsSync(recRes.reportPath));
+    const reportText = fs.readFileSync(recRes.reportPath, 'utf8');
+    assert.match(reportText, /OK_ESTIMATED_SIZE/);
+    assert.match(reportText, /ESTIMATED_CARVE_SIZE/);
+    assert.match(reportText, /1 estimated-size carve/i);
 
+    // #4: walkFolderEntries and scanVssSnapshotsForPrefix report cap truncation clearly
+    const capDir = path.join(tmpDir, 'cap_folder');
+    fs.mkdirSync(capDir, { recursive: true });
+    for (let i = 0; i < 4; i++) {
+      fs.writeFileSync(path.join(capDir, `file_${i}.txt`), `hello ${i}`);
+    }
+    const walked: Array<Record<string, unknown>> = [];
+    const walkStats = { truncated: false };
+    walkFolderEntries(capDir, walked, 2, null, '', walkStats);
+    assert.equal(walked.length, 2);
+    assert.equal(walkStats.truncated, true);
 
-
+    const vssOut: Array<Record<string, unknown>> = [];
+    const vssWarnings: string[] = [];
+    await scanVssSnapshotsForPrefix('Users\\Bob', new Set<string>(), vssOut, 1, {
+      platform: 'win32',
+      driveLetter: 'C',
+      volLetterByGuid: new Map([['\\\\?\\volume{v1}', 'C:']]),
+      warnings: vssWarnings,
+      runPowerShellJsonFn: async () => [
+        { DeviceObject: '\\\\?\\GLOBALROOT\\Snap1', VolumeName: '\\\\?\\Volume{v1}\\', InstallDate: '20261101' },
+        { DeviceObject: '\\\\?\\GLOBALROOT\\Snap2', VolumeName: '\\\\?\\Volume{v1}\\', InstallDate: '20261102' },
+        { DeviceObject: '\\\\?\\GLOBALROOT\\Snap3', VolumeName: '\\\\?\\Volume{v1}\\', InstallDate: '20261103' },
+        { DeviceObject: '\\\\?\\GLOBALROOT\\Snap4', VolumeName: '\\\\?\\Volume{v1}\\', InstallDate: '20261104' },
+      ],
+      walkFolderEntriesFn: (dir: string, temp: Array<Record<string, unknown>>, _lim: number, _m: unknown, _p: string, st?: { truncated: boolean }) => {
+        temp.push({ filename: 'a.txt', relPath: 'a.txt', devicePath: path.join(dir, 'a.txt'), size: 10 });
+        if (st) st.truncated = true;
+      },
+    });
+    assert.ok(vssWarnings.some((w) => /newest 3 of 4 Volume Shadow Copies/i.test(w)));
+    assert.ok(vssWarnings.some((w) => /snapshot cap/i.test(w)));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

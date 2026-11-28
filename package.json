@@ -17,6 +17,7 @@
     "productName": "Disk-Partition-Recovery-Explorer",
     "files": [
       "dist/**/*",
+      "!dist/assets/aistudio/**",
       "electron/**/*",
       "!electron/bin/**"
     ],

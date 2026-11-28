@@ -1558,9 +1558,53 @@ function scoreVideoClusterCjs(chunk) {
   return { isVideo: bestScore >= 4, hasMoovEnd };
 }
 
+function hasCompleteMoovInSpanCjs(fd, baseOff, spanEnd, sectorSize) {
+  let cursor = baseOff;
+  let sawMoov = false;
+  const hdr = Buffer.allocUnsafe(16);
+  for (let boxes = 0; boxes < 64 && cursor + 8 <= spanEnd; boxes++) {
+    let n = 0;
+    try {
+      n = readAlignedSync(fd, hdr, 0, Math.min(16, spanEnd - cursor), cursor, sectorSize);
+    } catch {
+      return false;
+    }
+    if (n < 8) break;
+    let boxSize = hdr.readUInt32BE(0);
+    const boxType = hdr.toString('ascii', 4, 8);
+    if (boxSize === 1 && n >= 16) {
+      const hi = hdr.readUInt32BE(8);
+      const lo = hdr.readUInt32BE(12);
+      boxSize = hi * 4294967296 + lo;
+    } else if (boxSize === 0) {
+      boxSize = spanEnd - cursor;
+    }
+    if (!Number.isFinite(boxSize) || boxSize < 8 || cursor + boxSize > spanEnd) break;
+    if (!/^[\x20-\x7e]{4}$/.test(boxType)) break;
+    if (boxType === 'moov') sawMoov = true;
+    cursor += boxSize;
+  }
+  return sawMoov;
+}
+
+function buildStitchedCandidateFilenameCjs(entry, ext) {
+  const rawName = String(entry.filename || '');
+  if (!rawName) {
+    const base = entry.offset ? `Sector_${Math.floor(entry.offset / 512)}_stitched` : 'video_stitched';
+    return ext ? `${base}.${ext}` : base;
+  }
+  const dotIdx = rawName.lastIndexOf('.');
+  if (dotIdx > 0) {
+    const stem = rawName.slice(0, dotIdx);
+    const tail = rawName.slice(dotIdx);
+    return stem.endsWith('_stitched') ? rawName : `${stem}_stitched${tail}`;
+  }
+  return ext ? `${rawName}_stitched.${ext}` : `${rawName}_stitched`;
+}
+
 /**
  * Streaming fd-based fragmented/interleaved video reassembly after Stage 2 worker carving.
- * Converts interrupted MP4/MOV/M4V/3GP carved entries into multi-extent `native-runs` entries.
+ * Leaves intact/complete videos untouched and emits multi-extent reassemblies as separate candidates.
  */
 function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockSize = 4096) {
   if (!devicePath || !Array.isArray(results) || results.length === 0) return [];
@@ -1568,9 +1612,10 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
     .filter((r) => !['mp4', 'mov', 'm4v', '3gp'].includes(String(r.extensionHint || '').toLowerCase()))
     .map((r) => ({ start: r.offset || 0, end: (r.offset || 0) + Math.max(512, r.size || 0) }));
   const insideNonVid = (off) => nonVideoRanges.some((rg) => off >= rg.start && off < rg.end);
+  const existingIds = new Set(results.map((r) => r.id).filter(Boolean));
 
   let fd;
-  const updated = [];
+  const stitchedCandidates = [];
   try {
     fd = fs.openSync(devicePath, 'r');
     const sectorSize = detectSectorSizeSync(fd);
@@ -1579,14 +1624,23 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
     for (const entry of results) {
       const ext = String(entry.extensionHint || '').toLowerCase();
       if ((entry.sourceKind !== 'carved' && entry.sourceKind !== 'native-device') || !['mp4', 'mov', 'm4v', '3gp'].includes(ext)) continue;
+      if (String(entry.id || '').endsWith('-stitched') || (Array.isArray(entry.runs) && entry.runs.length > 1)) continue;
+
+      const isTruncatedCandidate = Boolean(entry.truncated) || entry.status === 'OK_TRUNCATED';
+      if (!isTruncatedCandidate) continue;
+
       const baseOff = entry.offset || 0;
       const declaredSize = entry.size || 0;
       if (declaredSize < 512 || declaredSize > 512 * 1024 * 1024) continue;
+      const declaredEnd = Math.min(limitBytes, baseOff + declaredSize);
+
+      if (hasCompleteMoovInSpanCjs(fd, baseOff, declaredEnd, sectorSize)) {
+        continue;
+      }
 
       const runs = [];
       let frag1End = baseOff + step;
       let interrupted = false;
-      const declaredEnd = Math.min(limitBytes, baseOff + declaredSize);
 
       for (let pos = baseOff + step; pos + step <= declaredEnd; pos += step) {
         if (insideNonVid(pos)) { interrupted = true; break; }
@@ -1605,7 +1659,7 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
         frag1End = pos + n;
       }
 
-      if (!interrupted && declaredEnd < limitBytes && (entry.truncated || entry.status === 'OK_TRUNCATED')) {
+      if (!interrupted && declaredEnd < limitBytes && isTruncatedCandidate) {
         interrupted = true;
       }
       if (!interrupted) continue;
@@ -1682,14 +1736,25 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
           if (rn < want) hdrBuf.fill(0, hPos + Math.max(0, rn), hPos + want);
           hPos += want;
         }
-        entry.runs = runs;
-        entry.size = totalSize;
-        entry.calculatedSize = totalSize;
-        entry.truncated = !sawMoovAtEnd;
-        entry.headerSample = new Uint8Array(hdrBuf.buffer, hdrBuf.byteOffset, hPos);
-        entry.discoveryCrc32 = computeCrc32Cjs(hdrBuf, 0, hPos);
-        entry.details = `${entry.details || `${ext.toUpperCase()} stream`} · stitched ${runs.length} non-contiguous fragments`;
-        updated.push(entry);
+
+        let candidateId = `${entry.id || `drv-${baseOff}-${ext}`}-stitched`;
+        while (existingIds.has(candidateId)) candidateId = `${candidateId}-extra`;
+        existingIds.add(candidateId);
+
+        const stitchedEntry = {
+          ...entry,
+          id: candidateId,
+          filename: buildStitchedCandidateFilenameCjs(entry, ext),
+          runs,
+          size: totalSize,
+          calculatedSize: totalSize,
+          truncated: !sawMoovAtEnd,
+          status: sawMoovAtEnd ? 'OK' : 'OK_TRUNCATED',
+          headerSample: new Uint8Array(hdrBuf.buffer, hdrBuf.byteOffset, hPos),
+          discoveryCrc32: computeCrc32Cjs(hdrBuf, 0, hPos),
+          details: `${entry.details || `${ext.toUpperCase()} stream`} · stitched ${runs.length} non-contiguous fragments (extra candidate)`,
+        };
+        stitchedCandidates.push(stitchedEntry);
       }
     }
   } catch {
@@ -1699,7 +1764,7 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
       try { fs.closeSync(fd); } catch { /* ignore */ }
     }
   }
-  return updated;
+  return stitchedCandidates;
 }
 
 module.exports = {

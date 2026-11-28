@@ -272,6 +272,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
             discoveryCrc32: item.discoveryCrc32,
             ntfsCompressed: item.ntfsCompressed,
             ntfsEncrypted: item.ntfsEncrypted,
+            sizeEstimated: item.sizeEstimated,
             extension: item.extension,
             repairIfTruncated: !item.repaired && isRepairableExplorerFile(item),
             modifiedAtMs: item.modifiedAt,

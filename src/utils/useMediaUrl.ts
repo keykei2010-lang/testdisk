@@ -33,8 +33,17 @@ export function useMediaUrl({
     if (!enabled) return;
 
     if (nativeKind === 'native-file' && devicePath) {
-      const normalized = devicePath.replace(/\\/g, '/').replace(/^\/+/, '');
-      const fileUrl = `file:///${normalized}`;
+      const cleaned = devicePath
+        .split('')
+        .filter((ch) => ch.charCodeAt(0) >= 0x20)
+        .join('')
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '');
+      const segments = cleaned.split('/').filter(Boolean);
+      const encoded = segments
+        .map((seg, idx) => (idx === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+        .join('/');
+      const fileUrl = `file:///${encoded}`;
       let active = true;
       queueMicrotask(() => {
         if (active) setUrlState({ key: cacheKey, url: fileUrl });

@@ -45,29 +45,32 @@ function checkCtrlSync(ctrl) {
 
 function checkOffsetAllocation(absOffset, unallocatedOnly, allocatedBitmaps) {
   if (!unallocatedOnly || !allocatedBitmaps || allocatedBitmaps.length === 0) {
-    return { allocated: false, verified: false };
+    return { allocated: false, verified: false, nextClusterOffset: 0 };
   }
   for (const bmInfo of allocatedBitmaps) {
     if (absOffset >= bmInfo.volStart && absOffset < bmInfo.volEnd) {
-      const lcn = Math.floor((absOffset - bmInfo.volStart) / bmInfo.clusterBytes);
+      const clusterBytes = Math.max(512, bmInfo.clusterBytes || 4096);
+      const lcn = Math.floor((absOffset - bmInfo.volStart) / clusterBytes);
+      const nextClusterOffset = bmInfo.volStart + (lcn + 1) * clusterBytes;
       const bIdx = lcn >>> 3;
       if (bIdx < bmInfo.bitmap.length) {
         if (bmInfo.sectorValidity) {
           const secIdx = bIdx >>> 9;
           const vByte = secIdx >>> 3;
           if (vByte >= bmInfo.sectorValidity.length || (bmInfo.sectorValidity[vByte] & (1 << (secIdx & 7))) === 0) {
-            return { allocated: false, verified: false };
+            return { allocated: false, verified: false, nextClusterOffset };
           }
         }
         return {
           allocated: (bmInfo.bitmap[bIdx] & (1 << (lcn & 7))) !== 0,
           verified: true,
+          nextClusterOffset,
         };
       }
-      return { allocated: false, verified: false };
+      return { allocated: false, verified: false, nextClusterOffset };
     }
   }
-  return { allocated: false, verified: false };
+  return { allocated: false, verified: false, nextClusterOffset: 0 };
 }
 
 function checkRangeAllocation(absOffset, sizeBytes, unallocatedOnly, allocatedBitmaps) {
@@ -138,21 +141,129 @@ function safeReadAligned(fd, dstBuf, dstOff, len, pos, sectorSize = 512) {
   }
 }
 
-function measureMp4FromFd(fd, startOffset, maxEnd, sectorSize = 512) {
+/**
+ * Buffered lookahead reader eliminating repeated tiny 2B-512B OS reads during signature measurement.
+ * Serves hits inside the active 16 MiB worker chunkBuf with zero copies, and buffers beyond-chunk reads
+ * in a reusable 4 MiB aligned cache buffer.
+ */
+function createStreamCursorReader(
+  fd,
+  sectorSize = 512,
+  totalLimitBytes = Number.MAX_SAFE_INTEGER,
+  ctrl = null,
+  cacheSize = 4 * 1024 * 1024,
+) {
+  const effSec = normalizeSectorSize(sectorSize || 512);
+  const alignedCacheSize = Math.max(effSec, Math.floor(cacheSize / effSec) * effSec);
+  const cacheBuf = Buffer.allocUnsafe(alignedCacheSize);
+  let cacheStart = -1;
+  let cacheLen = 0;
+
+  let baseBuf = null;
+  let baseStart = -1;
+  let baseLen = 0;
+
+  const setBaseChunk = (buf, start, len) => {
+    baseBuf = buf;
+    baseStart = start;
+    baseLen = len;
+  };
+
+  const getSlice = (absPos, minBytes = 1, preferBytes = 0) => {
+    if (absPos < 0 || absPos >= totalLimitBytes) return null;
+    if (
+      baseBuf &&
+      absPos >= baseStart &&
+      absPos + minBytes <= baseStart + baseLen
+    ) {
+      const rel = absPos - baseStart;
+      return baseBuf.subarray(rel, baseLen);
+    }
+    if (
+      cacheStart >= 0 &&
+      absPos >= cacheStart &&
+      absPos + minBytes <= cacheStart + cacheLen
+    ) {
+      const rel = absPos - cacheStart;
+      return cacheBuf.subarray(rel, cacheLen);
+    }
+
+    const alignedStart = Math.floor(absPos / effSec) * effSec;
+    const availLimit = Math.max(0, totalLimitBytes - alignedStart);
+    const wantRaw = preferBytes > 0 ? Math.max(effSec, (absPos - alignedStart) + preferBytes) : alignedCacheSize;
+    const toRead = Math.min(alignedCacheSize, Math.max(effSec, Math.ceil(Math.min(availLimit, wantRaw) / effSec) * effSec));
+    if (toRead <= 0) return null;
+    const n = safeReadAligned(fd, cacheBuf, 0, toRead, alignedStart, effSec);
+    if (n <= 0) return null;
+    cacheStart = alignedStart;
+    cacheLen = n;
+    const rel = absPos - cacheStart;
+    if (rel < 0 || rel + minBytes > cacheLen) return null;
+    return cacheBuf.subarray(rel, cacheLen);
+  };
+
+  const readExact = (absPos, dstBuf, len) => {
+    let filled = 0;
+    while (filled < len && absPos + filled < totalLimitBytes) {
+      if (ctrl && (filled & 65535) === 0 && checkCtrlSync(ctrl)) return 0;
+      const view = getSlice(absPos + filled, 1);
+      if (!view || view.length === 0) break;
+      const take = Math.min(len - filled, view.length);
+      view.copy(dstBuf, filled, 0, take);
+      filled += take;
+    }
+    return filled;
+  };
+
+  const findPattern = (startOffset, maxScanLen, maxEnd, patternBuf) => {
+    const limit = Math.min(maxEnd, totalLimitBytes, startOffset + maxScanLen);
+    const overlap = Math.max(1, patternBuf.length - 1);
+    let pos = startOffset;
+    while (pos < limit) {
+      if (ctrl && checkCtrlSync(ctrl)) return -1;
+      const view = getSlice(pos, patternBuf.length);
+      if (!view || view.length < patternBuf.length) break;
+      const boundedLen = Math.min(view.length, limit - pos);
+      if (boundedLen < patternBuf.length) break;
+      const hitIdx = view.subarray(0, boundedLen).indexOf(patternBuf);
+      if (hitIdx !== -1) return pos + hitIdx;
+      if (pos + boundedLen >= limit) break;
+      pos += boundedLen - overlap;
+    }
+    return -1;
+  };
+
+  return {
+    setBaseChunk,
+    getSlice,
+    readExact,
+    findPattern,
+    getTotalLimit: () => totalLimitBytes,
+    getCtrl: () => ctrl,
+  };
+}
+
+function measureMp4FromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd);
   let pos = startOffset;
-  const hdr = Buffer.allocUnsafe(16);
   let sawMoov = false;
   let sawMdat = false;
   let lastValidEnd = startOffset;
+  const fallbackHdr = Buffer.allocUnsafe(16);
 
   for (let boxes = 0; boxes < 128 && pos + 8 <= maxEnd; boxes++) {
-    const n = safeReadAligned(fd, hdr, 0, 16, pos, sectorSize);
-    if (n < 8) break;
-    let boxSize = hdr.readUInt32BE(0);
-    const boxType = hdr.toString('ascii', 4, 8);
-    if (boxSize === 1 && n >= 16) {
-      const hi = hdr.readUInt32BE(8);
-      const lo = hdr.readUInt32BE(12);
+    let view = r.getSlice(pos, 16);
+    if (!view) {
+      const n = r.readExact(pos, fallbackHdr, Math.min(16, maxEnd - pos));
+      if (n < 8) break;
+      view = fallbackHdr.subarray(0, n);
+    }
+    if (view.length < 8) break;
+    let boxSize = view.readUInt32BE(0);
+    const boxType = view.toString('ascii', 4, 8);
+    if (boxSize === 1 && view.length >= 16) {
+      const hi = view.readUInt32BE(8);
+      const lo = view.readUInt32BE(12);
       boxSize = hi * 4294967296 + lo;
     } else if (boxSize === 0) {
       boxSize = maxEnd - pos;
@@ -174,37 +285,43 @@ function measureMp4FromFd(fd, startOffset, maxEnd, sectorSize = 512) {
   };
 }
 
-function measureJpgFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null) {
+function measureJpgFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd, ctrl);
   const maxJpg = Math.min(maxEnd, startOffset + 48 * 1024 * 1024);
-  const segHdr = Buffer.allocUnsafe(4);
+  const segScratch = Buffer.allocUnsafe(4);
   let pos = startOffset + 2;
   let sawSos = false;
 
   for (let segs = 0; segs < 256 && pos + 2 <= maxJpg; segs++) {
     if (checkCtrlSync(ctrl)) return null;
-    const n = safeReadAligned(fd, segHdr, 0, 4, pos, sectorSize);
-    if (n < 2) break;
-    if (segHdr[0] !== 0xff) {
+    let view = r.getSlice(pos, 4);
+    if (!view) {
+      const n = r.readExact(pos, segScratch, Math.min(4, maxJpg - pos));
+      if (n < 2) break;
+      view = segScratch.subarray(0, n);
+    }
+    if (view[0] !== 0xff) {
       if (sawSos) break;
       return null;
     }
     let mIdx = 1;
-    while (mIdx < n && segHdr[mIdx] === 0xff) {
+    while (mIdx < view.length && view[mIdx] === 0xff) {
       pos++;
       mIdx++;
     }
-    const marker = segHdr[mIdx];
+    if (mIdx >= view.length) break;
+    const marker = view[mIdx];
     pos += 2;
     if (marker === 0xd9) return { size: pos - startOffset, truncated: false, sizeEstimated: false };
     if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd8)) continue;
-    if (n < mIdx + 3) {
-      const lenBuf = Buffer.allocUnsafe(2);
-      if (safeReadAligned(fd, lenBuf, 0, 2, pos, sectorSize) < 2) break;
-      const segLen = lenBuf.readUInt16BE(0);
+    if (view.length < mIdx + 3) {
+      const lenView = r.getSlice(pos, 2);
+      if (!lenView || lenView.length < 2) break;
+      const segLen = lenView.readUInt16BE(0);
       if (segLen < 2) break;
       pos += segLen;
     } else {
-      const segLen = segHdr.readUInt16BE(mIdx + 1);
+      const segLen = view.readUInt16BE(mIdx + 1);
       if (segLen < 2) break;
       pos += segLen;
     }
@@ -216,15 +333,14 @@ function measureJpgFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null
 
   if (!sawSos) return null;
 
-  const chunk = Buffer.allocUnsafe(262144);
   let prevFf = false;
   while (pos < maxJpg) {
     if (checkCtrlSync(ctrl)) return null;
-    const toRead = Math.min(chunk.length, maxJpg - pos);
-    const n = safeReadAligned(fd, chunk, 0, toRead, pos, sectorSize);
-    if (n <= 0) break;
-    for (let i = 0; i < n; i++) {
-      const b = chunk[i];
+    const view = r.getSlice(pos, 1);
+    if (!view || view.length <= 0) break;
+    const limit = Math.min(view.length, maxJpg - pos);
+    for (let i = 0; i < limit; i++) {
+      const b = view[i];
       if (prevFf) {
         if (b === 0xd9) return { size: pos + i + 1 - startOffset, truncated: false, sizeEstimated: false };
         prevFf = b === 0xff;
@@ -232,7 +348,7 @@ function measureJpgFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null
       }
       if (b === 0xff) prevFf = true;
     }
-    pos += n;
+    pos += limit;
   }
   return {
     size: Math.min(maxJpg - startOffset, 2 * 1024 * 1024),
@@ -241,14 +357,18 @@ function measureJpgFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null
   };
 }
 
-function measurePngFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
-  const hdr = Buffer.allocUnsafe(12);
+function measurePngFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd);
+  const hdrScratch = Buffer.allocUnsafe(12);
   let pos = startOffset + 8;
   for (let i = 0; i < 256 && pos + 12 <= maxEnd; i++) {
-    const n = safeReadAligned(fd, hdr, 0, 12, pos, sectorSize);
-    if (n < 12) break;
-    const len = hdr.readUInt32BE(0);
-    const type = hdr.toString('ascii', 4, 8);
+    let view = r.getSlice(pos, 12);
+    if (!view) {
+      if (r.readExact(pos, hdrScratch, 12) < 12) break;
+      view = hdrScratch;
+    }
+    const len = view.readUInt32BE(0);
+    const type = view.toString('ascii', 4, 8);
     if (len > 32 * 1024 * 1024) return null;
     const nextPos = pos + 12 + len;
     if (nextPos > maxEnd) return { size: maxEnd - startOffset, truncated: true, sizeEstimated: false };
@@ -258,35 +378,24 @@ function measurePngFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
   return null;
 }
 
-function findMarkerInStream(fd, startOffset, maxScanLen, maxEnd, patternBuf, sectorSize = 512, ctrl = null) {
-  const limit = Math.min(maxEnd, startOffset + maxScanLen);
-  const scanChunk = Buffer.allocUnsafe(131072);
-  let pos = startOffset;
-  const overlap = Math.max(1, patternBuf.length - 1);
-
-  while (pos < limit) {
-    if (checkCtrlSync(ctrl)) return -1;
-    const toRead = Math.min(scanChunk.length, limit - pos);
-    const n = safeReadAligned(fd, scanChunk, 0, toRead, pos, sectorSize);
-    if (n < patternBuf.length) break;
-    const hitIdx = scanChunk.subarray(0, n).indexOf(patternBuf);
-    if (hitIdx !== -1) return pos + hitIdx;
-    if (pos + n >= limit) break;
-    pos += n - overlap;
-  }
-  return -1;
+function findMarkerInStream(fd, startOffset, maxScanLen, maxEnd, patternBuf, sectorSize = 512, ctrl = null, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd, ctrl);
+  return r.findPattern(startOffset, maxScanLen, maxEnd, patternBuf);
 }
 
-function measurePdfFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null) {
+function measurePdfFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd, ctrl);
   const eofMarker = Buffer.from('%%EOF', 'ascii');
-  const hit = findMarkerInStream(fd, startOffset, 64 * 1024 * 1024, maxEnd, eofMarker, sectorSize, ctrl);
+  const hit = r.findPattern(startOffset, 64 * 1024 * 1024, maxEnd, eofMarker);
   if (hit !== -1) {
     let end = hit + 5;
-    const tail = Buffer.allocUnsafe(4);
-    const tn = safeReadAligned(fd, tail, 0, Math.min(4, maxEnd - end), end, sectorSize);
-    for (let i = 0; i < tn; i++) {
-      if (tail[i] === 0x0d || tail[i] === 0x0a) end++;
-      else break;
+    const view = r.getSlice(end, 1);
+    if (view) {
+      const tn = Math.min(4, maxEnd - end, view.length);
+      for (let i = 0; i < tn; i++) {
+        if (view[i] === 0x0d || view[i] === 0x0a) end++;
+        else break;
+      }
     }
     return { size: end - startOffset, truncated: false, sizeEstimated: false };
   }
@@ -297,16 +406,47 @@ function measurePdfFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null
   };
 }
 
-function measureZipFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null) {
+function measureZipFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd, ctrl);
   const eocdSig = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
-  const hit = findMarkerInStream(fd, startOffset, 128 * 1024 * 1024, maxEnd, eocdSig, sectorSize, ctrl);
-  if (hit !== -1 && hit + 22 <= maxEnd) {
+  const cdSig = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
+  const searchMax = 128 * 1024 * 1024;
+  let searchFrom = startOffset + 30;
+  let lastValidTotal = -1;
+
+  while (searchFrom < maxEnd && searchFrom - startOffset < searchMax) {
+    const hit = r.findPattern(searchFrom, searchMax - (searchFrom - startOffset), maxEnd, eocdSig);
+    if (hit === -1 || hit + 22 > maxEnd) break;
+    let view = r.getSlice(hit, 22);
     const eocdBuf = Buffer.allocUnsafe(22);
-    if (safeReadAligned(fd, eocdBuf, 0, 22, hit, sectorSize) === 22) {
-      const commentLen = eocdBuf.readUInt16LE(20);
-      const total = Math.min(maxEnd - startOffset, hit + 22 + commentLen - startOffset);
+    if (!view || view.length < 22) {
+      if (r.readExact(hit, eocdBuf, 22) < 22) break;
+      view = eocdBuf;
+    }
+    const cdSize = view.readUInt32LE(12);
+    const cdOffset = view.readUInt32LE(16);
+    const commentLen = view.readUInt16LE(20);
+    const total = Math.min(maxEnd - startOffset, hit + 22 + commentLen - startOffset);
+
+    // Confirm EOCD points to a valid Central Directory header relative to startOffset (skips nested ZIP EOCDs)
+    let matchesOuterCd = false;
+    if (cdOffset > 0 && startOffset + cdOffset + 4 <= hit) {
+      const cdView = r.getSlice(startOffset + cdOffset, 4);
+      if (cdView && cdView.length >= 4 && cdView.subarray(0, 4).equals(cdSig)) {
+        matchesOuterCd = true;
+      }
+    } else if (cdOffset === 0 && cdSize === 0) {
+      matchesOuterCd = true;
+    }
+    lastValidTotal = total;
+    if (matchesOuterCd) {
       return { size: total, truncated: false, sizeEstimated: false };
     }
+    searchFrom = hit + 4;
+  }
+
+  if (lastValidTotal > 0) {
+    return { size: lastValidTotal, truncated: false, sizeEstimated: false };
   }
   return {
     size: Math.min(8 * 1024 * 1024, maxEnd - startOffset),
@@ -315,14 +455,15 @@ function measureZipFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null
   };
 }
 
-function measureGifFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null) {
-  const hdr = Buffer.allocUnsafe(16);
-  if (safeReadAligned(fd, hdr, 0, 13, startOffset, sectorSize) < 13) return null;
-  const ver = hdr.toString('ascii', 0, 6);
+function measureGifFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd, ctrl);
+  const hdrView = r.getSlice(startOffset, 13);
+  if (!hdrView || hdrView.length < 13) return null;
+  const ver = hdrView.toString('ascii', 0, 6);
   if (ver !== 'GIF87a' && ver !== 'GIF89a') return null;
   const maxGif = Math.min(maxEnd, startOffset + 25 * 1024 * 1024);
   const trailer = Buffer.from([0x00, 0x3b]);
-  const hit = findMarkerInStream(fd, startOffset + 13, maxGif - (startOffset + 13), maxGif, trailer, sectorSize, ctrl);
+  const hit = r.findPattern(startOffset + 13, maxGif - (startOffset + 13), maxGif, trailer);
   if (hit !== -1) return { size: hit + 2 - startOffset, truncated: false, sizeEstimated: false };
   return {
     size: Math.min(2 * 1024 * 1024, maxGif - startOffset),
@@ -331,24 +472,32 @@ function measureGifFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null
   };
 }
 
-function measureSqliteFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
-  const hdr = Buffer.allocUnsafe(36);
-  if (safeReadAligned(fd, hdr, 0, 36, startOffset, sectorSize) < 36) return null;
-  let pageSize = hdr.readUInt16BE(16);
+function measureSqliteFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd);
+  const view = r.getSlice(startOffset, 36);
+  if (!view || view.length < 36) return null;
+  let pageSize = view.readUInt16BE(16);
   if (pageSize === 1) pageSize = 65536;
-  const pageCount = hdr.readUInt32BE(28);
+  const pageCount = view.readUInt32BE(28);
   if (pageSize < 512 || (pageSize & (pageSize - 1)) !== 0 || pageCount === 0) return null;
   const decl = pageSize * pageCount;
   const avail = maxEnd - startOffset;
   return { size: Math.min(decl, avail), truncated: decl > avail, sizeEstimated: false };
 }
 
-function detectZipFlavorFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
+function detectZipFlavorFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = null) {
   const probeLen = Math.min(32768, Math.max(0, maxEnd - startOffset));
   if (probeLen < 30) return 'zip';
-  const buf = Buffer.allocUnsafe(probeLen);
-  const n = safeReadAligned(fd, buf, 0, probeLen, startOffset, sectorSize);
-  const ascii = buf.toString('latin1', 0, n);
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd);
+  const view = r.getSlice(startOffset, Math.min(probeLen, 512));
+  let ascii;
+  if (view && view.length >= probeLen) {
+    ascii = view.toString('latin1', 0, probeLen);
+  } else {
+    const buf = Buffer.allocUnsafe(probeLen);
+    const n = r.readExact(startOffset, buf, probeLen);
+    ascii = buf.toString('latin1', 0, n);
+  }
   if (ascii.includes('word/')) return 'docx';
   if (ascii.includes('xl/')) return 'xlsx';
   if (ascii.includes('ppt/')) return 'pptx';
@@ -366,25 +515,34 @@ function detectZipFlavorFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
   return 'zip';
 }
 
-function detectOle2FlavorFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
+function detectOle2FlavorFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = null) {
   const probeLen = Math.min(65536, Math.max(0, maxEnd - startOffset));
   if (probeLen < 512) return 'doc';
-  const buf = Buffer.allocUnsafe(probeLen);
-  const n = safeReadAligned(fd, buf, 0, probeLen, startOffset, sectorSize);
-  const text16 = buf.toString('utf16le', 0, n);
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd);
+  const view = r.getSlice(startOffset, 512);
+  let sliceBuf;
+  if (view && view.length >= probeLen) {
+    sliceBuf = view.subarray(0, probeLen);
+  } else {
+    sliceBuf = Buffer.allocUnsafe(probeLen);
+    const n = r.readExact(startOffset, sliceBuf, probeLen);
+    sliceBuf = sliceBuf.subarray(0, n);
+  }
+  const text16 = sliceBuf.toString('utf16le');
   if (text16.includes('__substg1.0') || text16.includes('__properties_version1.0')) return 'msg';
   if (text16.includes('WordDocument')) return 'doc';
   if (text16.includes('Workbook') || text16.includes('Book')) return 'xls';
   if (text16.includes('PowerPoint Document') || text16.includes('Current User')) return 'ppt';
   if (text16.includes('Quill')) return 'pub';
-  if (text16.includes('SummaryInformation') && buf.toString('latin1', 0, n).includes('Windows Installer')) return 'msi';
+  if (text16.includes('SummaryInformation') && sliceBuf.toString('latin1').includes('Windows Installer')) return 'msi';
   return 'doc';
 }
 
-function measureRifxFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
-  const hdr = Buffer.allocUnsafe(16);
-  if (safeReadAligned(fd, hdr, 0, 12, startOffset, sectorSize) < 12) return null;
-  const declared = hdr.readUInt32BE(4) + 8;
+function measureRifxFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd);
+  const view = r.getSlice(startOffset, 12);
+  if (!view || view.length < 12) return null;
+  const declared = view.readUInt32BE(4) + 8;
   const avail = maxEnd - startOffset;
   if (declared < 16) return null;
   return {
@@ -394,26 +552,31 @@ function measureRifxFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
   };
 }
 
-function measurePsdFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
-  const hdr = Buffer.allocUnsafe(30);
-  if (safeReadAligned(fd, hdr, 0, 30, startOffset, sectorSize) < 30) return null;
+function measurePsdFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd);
+  const hdr = r.getSlice(startOffset, 30);
+  if (!hdr || hdr.length < 30) return null;
   const ver = hdr.readUInt16BE(4);
   if (ver !== 1 && ver !== 2) return null;
   const ext = ver === 2 ? 'psb' : 'psd';
   let pos = 26;
-  const lenBuf = Buffer.allocUnsafe(8);
+  const lenScratch = Buffer.allocUnsafe(8);
   for (let sec = 0; sec < 3; sec++) {
     const is8 = ver === 2 && sec === 2;
     const need = is8 ? 8 : 4;
     if (startOffset + pos + need > maxEnd) {
       return { ext, size: maxEnd - startOffset, truncated: true, sizeEstimated: true };
     }
-    if (safeReadAligned(fd, lenBuf, 0, need, startOffset + pos, sectorSize) < need) {
-      return { ext, size: pos, truncated: true, sizeEstimated: true };
+    let lenView = r.getSlice(startOffset + pos, need);
+    if (!lenView || lenView.length < need) {
+      if (r.readExact(startOffset + pos, lenScratch, need) < need) {
+        return { ext, size: pos, truncated: true, sizeEstimated: true };
+      }
+      lenView = lenScratch;
     }
     const secLen = is8
-      ? lenBuf.readUInt32BE(0) * 4294967296 + lenBuf.readUInt32BE(4)
-      : lenBuf.readUInt32BE(0);
+      ? lenView.readUInt32BE(0) * 4294967296 + lenView.readUInt32BE(4)
+      : lenView.readUInt32BE(0);
     pos += need + secLen;
     if (startOffset + pos > maxEnd) {
       return { ext, size: maxEnd - startOffset, truncated: true, sizeEstimated: true };
@@ -428,25 +591,30 @@ function measurePsdFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
   return { ext, size: total, truncated: true, sizeEstimated: true };
 }
 
-function measureTarFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
+function measureTarFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd);
   const avail = Math.min(maxEnd - startOffset, 64 * 1024 * 1024);
-  const hdr = Buffer.allocUnsafe(512);
+  const hdrScratch = Buffer.allocUnsafe(512);
   let pos = 0;
   let zeroBlocks = 0;
   while (pos + 512 <= avail) {
-    if (safeReadAligned(fd, hdr, 0, 512, startOffset + pos, sectorSize) < 512) break;
-    if (isSectorAllZero(hdr, 0)) {
+    let view = r.getSlice(startOffset + pos, 512);
+    if (!view || view.length < 512) {
+      if (r.readExact(startOffset + pos, hdrScratch, 512) < 512) break;
+      view = hdrScratch;
+    }
+    if (isSectorAllZero(view, 0)) {
       zeroBlocks++;
       pos += 512;
       if (zeroBlocks >= 2) return { size: pos, truncated: false, sizeEstimated: false };
       continue;
     }
     zeroBlocks = 0;
-    const magic = hdr.toString('ascii', 257, 262);
+    const magic = view.toString('ascii', 257, 262);
     if (magic !== 'ustar') {
       return pos >= 512 ? { size: pos, truncated: true, sizeEstimated: true } : null;
     }
-    const sizeOct = hdr.toString('ascii', 124, 136).replace(/\0.*$/, '').trim();
+    const sizeOct = view.toString('ascii', 124, 136).replace(/\0.*$/, '').trim();
     const entryBytes = parseInt(sizeOct || '0', 8) || 0;
     const dataBlocks = Math.ceil(entryBytes / 512) * 512;
     pos += 512 + dataBlocks;
@@ -454,16 +622,21 @@ function measureTarFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
   return pos >= 512 ? { size: Math.min(avail, pos), truncated: true, sizeEstimated: true } : null;
 }
 
-function measurePstFromFd(fd, startOffset, maxEnd, sectorSize = 512) {
+function measurePstFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = null) {
+  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd);
   const avail = maxEnd - startOffset;
-  const hdr = Buffer.allocUnsafe(200);
-  const n = safeReadAligned(fd, hdr, 0, 200, startOffset, sectorSize);
-  if (n >= 192 && hdr.toString('ascii', 0, 4) === '!BDN') {
+  const view = r.getSlice(startOffset, 200);
+  const hdr = view && view.length >= 192 ? view : (() => {
+    const scratch = Buffer.allocUnsafe(200);
+    const n = r.readExact(startOffset, scratch, Math.min(200, avail));
+    return scratch.subarray(0, n);
+  })();
+  if (hdr.length >= 192 && hdr.toString('ascii', 0, 4) === '!BDN') {
     const wVer = hdr.readUInt16LE(10);
     let eofSize = 0;
-    if (wVer >= 23 && n >= 192) {
+    if (wVer >= 23 && hdr.length >= 192) {
       eofSize = Number(hdr.readBigUInt64LE(0xb8));
-    } else if (wVer > 0 && wVer < 23 && n >= 176) {
+    } else if (wVer > 0 && wVer < 23 && hdr.length >= 176) {
       eofSize = hdr.readUInt32LE(0xa8);
     }
     if (Number.isFinite(eofSize) && eofSize >= 512 && eofSize <= 32 * 1024 * 1024 * 1024) {
@@ -563,6 +736,7 @@ async function scanRange({
     Math.max(64 * 1024, Math.ceil(Math.max(sectorSize, expectedBytes) / sectorSize) * sectorSize),
   );
   const chunkBuf = Buffer.allocUnsafe(chunkSize);
+  const streamReader = createStreamCursorReader(fd, sectorSize, totalLimitBytes, ctrl, 4 * 1024 * 1024);
   let cursor = cursorStart;
   let totalBytesScanned = 0;
   let cancelled = false;
@@ -619,6 +793,7 @@ async function scanRange({
       const n = readRes.bytesRead;
       if (n <= 0) break;
 
+      streamReader.setBaseChunk(chunkBuf, cursor, n);
       let local = 0;
       const batch = [];
 
@@ -638,7 +813,9 @@ async function scanRange({
         if (unallocatedOnly) {
           if (!allocCheck.verified) unverifiedCoverage = true;
           if (allocCheck.allocated) {
-            local += scanStep;
+            const jumpTo = allocCheck.nextClusterOffset > absOffset ? allocCheck.nextClusterOffset : absOffset + scanStep;
+            const clusterJump = Math.ceil((jumpTo - absOffset) / scanStep) * scanStep;
+            local += Math.max(scanStep, clusterJump);
             continue;
           }
         }
@@ -677,13 +854,13 @@ async function scanRange({
           (b3 === 0xe0 || b3 === 0xe1 || b3 === 0xe2 || b3 === 0xdb || b3 === 0xee || b3 === 0xc0 || b3 === 0xc2)
         ) {
           matchedExt = 'jpg';
-          measured = measureJpgFromFd(fd, absOffset, totalLimitBytes, sectorSize, ctrl);
+          measured = measureJpgFromFd(fd, absOffset, totalLimitBytes, sectorSize, ctrl, streamReader);
         } else if (b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47 && b4 === 0x0d) {
           matchedExt = 'png';
-          measured = measurePngFromFd(fd, absOffset, totalLimitBytes, sectorSize);
+          measured = measurePngFromFd(fd, absOffset, totalLimitBytes, sectorSize, streamReader);
         } else if (b0 === 0x47 && b1 === 0x49 && b2 === 0x46 && b3 === 0x38) {
           matchedExt = 'gif';
-          measured = measureGifFromFd(fd, absOffset, totalLimitBytes, sectorSize, ctrl);
+          measured = measureGifFromFd(fd, absOffset, totalLimitBytes, sectorSize, ctrl, streamReader);
         } else if (b0 === 0x42 && b1 === 0x4d && local + 18 <= n) {
           const bfSize = chunkBuf.readUInt32LE(local + 2);
           const dibSize = chunkBuf.readUInt32LE(local + 14);
@@ -696,7 +873,7 @@ async function scanRange({
             measured = { size: Math.min(bfSize, avail), truncated: bfSize > avail, sizeEstimated: false };
           }
         } else if (b0 === 0x38 && b1 === 0x42 && b2 === 0x50 && b3 === 0x53) {
-          const pRes = measurePsdFromFd(fd, absOffset, totalLimitBytes, sectorSize);
+          const pRes = measurePsdFromFd(fd, absOffset, totalLimitBytes, sectorSize, streamReader);
           if (pRes) {
             matchedExt = pRes.ext;
             measured = { size: pRes.size, truncated: pRes.truncated, sizeEstimated: pRes.sizeEstimated };
@@ -719,22 +896,21 @@ async function scanRange({
           else if (brand === 'avif' || brand === 'avis') matchedExt = 'avif';
           else if (brand === 'heic' || brand === 'mif1' || brand === 'heix') matchedExt = 'heic';
           else matchedExt = 'mp4';
-          measured = measureMp4FromFd(fd, absOffset, totalLimitBytes, sectorSize);
+          measured = measureMp4FromFd(fd, absOffset, totalLimitBytes, sectorSize, streamReader);
           if (measured && measured.truncated && measured.size > scanStep && ['mp4', 'mov', 'm4v', '3gp'].includes(matchedExt)) {
-            const pBuf = Buffer.allocUnsafe(12);
             const maxScanEnd = Math.min(totalLimitBytes, absOffset + measured.size);
             for (let probe = absOffset + scanStep; probe + 12 <= maxScanEnd; probe += scanStep) {
               if (checkCtrlSync(ctrl)) break;
-              let p0, p1, p2, p3, p4, p5, p6, p7;
-              if (probe >= cursor && probe + 12 <= cursor + n) {
-                const rel = probe - cursor;
-                p0 = chunkBuf[rel]; p1 = chunkBuf[rel + 1]; p2 = chunkBuf[rel + 2]; p3 = chunkBuf[rel + 3];
-                p4 = chunkBuf[rel + 4]; p5 = chunkBuf[rel + 5]; p6 = chunkBuf[rel + 6]; p7 = chunkBuf[rel + 7];
-              } else {
-                if (safeReadAligned(fd, pBuf, 0, 12, probe, sectorSize) < 12) break;
-                p0 = pBuf[0]; p1 = pBuf[1]; p2 = pBuf[2]; p3 = pBuf[3];
-                p4 = pBuf[4]; p5 = pBuf[5]; p6 = pBuf[6]; p7 = pBuf[7];
-              }
+              const pView = streamReader.getSlice(probe, 12);
+              if (!pView || pView.length < 12) break;
+              const p0 = pView[0];
+              const p1 = pView[1];
+              const p2 = pView[2];
+              const p3 = pView[3];
+              const p4 = pView[4];
+              const p5 = pView[5];
+              const p6 = pView[6];
+              const p7 = pView[7];
               const isForeign =
                 (p0 === 0xff && p1 === 0xd8 && p2 === 0xff) ||
                 (p0 === 0x89 && p1 === 0x50 && p2 === 0x4e && p3 === 0x47) ||
@@ -776,7 +952,7 @@ async function scanRange({
           const fourcc = chunkBuf.toString('ascii', local + 8, local + 12);
           if (fourcc === 'Egg!') {
             matchedExt = 'aep';
-            measured = measureRifxFromFd(fd, absOffset, totalLimitBytes, sectorSize);
+            measured = measureRifxFromFd(fd, absOffset, totalLimitBytes, sectorSize, streamReader);
           }
         } else if (b0 === 0x52 && b1 === 0x49 && b2 === 0x46 && b3 === 0x46) {
           const fourcc = chunkBuf.toString('ascii', local + 8, local + 12);
@@ -807,25 +983,25 @@ async function scanRange({
           measured = { size: Math.min(32 * 1024 * 1024, avail), truncated: true, sizeEstimated: true };
         } else if (b0 === 0x25 && b1 === 0x50 && b2 === 0x44 && b3 === 0x46 && b4 === 0x2d) {
           matchedExt = 'pdf';
-          measured = measurePdfFromFd(fd, absOffset, totalLimitBytes, sectorSize, ctrl);
+          measured = measurePdfFromFd(fd, absOffset, totalLimitBytes, sectorSize, ctrl, streamReader);
         } else if (b0 === 0x50 && b1 === 0x4b && b2 === 0x03 && b3 === 0x04) {
-          matchedExt = detectZipFlavorFromFd(fd, absOffset, totalLimitBytes, sectorSize);
-          measured = measureZipFromFd(fd, absOffset, totalLimitBytes, sectorSize, ctrl);
+          matchedExt = detectZipFlavorFromFd(fd, absOffset, totalLimitBytes, sectorSize, streamReader);
+          measured = measureZipFromFd(fd, absOffset, totalLimitBytes, sectorSize, ctrl, streamReader);
         } else if (b0 === 0xd0 && b1 === 0xcf && b2 === 0x11 && b3 === 0xe0) {
-          matchedExt = detectOle2FlavorFromFd(fd, absOffset, totalLimitBytes, sectorSize);
+          matchedExt = detectOle2FlavorFromFd(fd, absOffset, totalLimitBytes, sectorSize, streamReader);
           measured = { size: Math.min(4 * 1024 * 1024, avail), truncated: true, sizeEstimated: true };
         } else if (b0 === 0x21 && b1 === 0x42 && b2 === 0x44 && b3 === 0x4e && local + 12 <= n) {
           const magic2 = chunkBuf.toString('ascii', local + 8, local + 10);
           if (magic2 === 'SM' || magic2 === 'SO') {
             matchedExt = magic2 === 'SO' ? 'ost' : 'pst';
-            measured = measurePstFromFd(fd, absOffset, totalLimitBytes, sectorSize);
+            measured = measurePstFromFd(fd, absOffset, totalLimitBytes, sectorSize, streamReader);
           }
         } else if (b0 === 0x7b && b1 === 0x5c && b2 === 0x72 && b3 === 0x74 && b4 === 0x66) {
           matchedExt = 'rtf';
           measured = { size: Math.min(2 * 1024 * 1024, avail), truncated: true, sizeEstimated: true };
         } else if (b0 === 0x53 && b1 === 0x51 && b2 === 0x4c && b3 === 0x69 && local + 15 <= n && chunkBuf.toString('ascii', local, local + 15) === 'SQLite format 3') {
           matchedExt = 'sqlite';
-          measured = measureSqliteFromFd(fd, absOffset, totalLimitBytes, sectorSize);
+          measured = measureSqliteFromFd(fd, absOffset, totalLimitBytes, sectorSize, streamReader);
         } else if (b0 === 0x49 && b1 === 0x44 && b2 === 0x33 && local + 10 <= n) {
           const tagSz =
             ((chunkBuf[local + 6] & 0x7f) << 21) |
@@ -874,7 +1050,7 @@ async function scanRange({
           }
         } else if (local + 265 <= n && chunkBuf[local + 257] === 0x75 && chunkBuf.toString('ascii', local + 257, local + 262) === 'ustar') {
           matchedExt = 'tar';
-          measured = measureTarFromFd(fd, absOffset, totalLimitBytes, sectorSize);
+          measured = measureTarFromFd(fd, absOffset, totalLimitBytes, sectorSize, streamReader);
         } else if (b0 === 0x42 && b1 === 0x4c && b2 === 0x45 && b3 === 0x4e && local + 12 <= n && chunkBuf.toString('ascii', local, local + 7) === 'BLENDER') {
           matchedExt = 'blend';
           measured = { size: Math.min(32 * 1024 * 1024, avail), truncated: true, sizeEstimated: true };
@@ -955,9 +1131,9 @@ async function scanRange({
             hRead = headerLen;
           } else {
             hdrSample = Buffer.allocUnsafe(headerLen);
-            hRead = safeReadAligned(fd, hdrSample, 0, headerLen, absOffset, sectorSize);
+            hRead = streamReader.readExact(absOffset, hdrSample, headerLen);
           }
-          const discoveryCrc32 = computeCrc32Buf(hdrSample, hRead);
+          const discoveryCrc32 = hRead > 0 ? computeCrc32Buf(hdrSample, hRead) : undefined;
           const isEstimated = Boolean(measured.sizeEstimated);
           const isTruncated = Boolean(measured.truncated || isEstimated);
 
@@ -978,7 +1154,8 @@ async function scanRange({
             sector: Math.floor(absOffset / sectorSize),
             devicePath,
             discoveryCrc32,
-            headerSample: new Uint8Array(hdrSample.buffer, hdrSample.byteOffset, hRead),
+            needsHeaderSample: hRead <= 0 ? true : undefined,
+            headerSample: hRead > 0 ? new Uint8Array(hdrSample.buffer, hdrSample.byteOffset, hRead) : new Uint8Array(0),
           };
           batch.push(entry);
           collectedEntries.push(entry);

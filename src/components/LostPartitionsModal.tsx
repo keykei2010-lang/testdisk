@@ -1,22 +1,27 @@
 import React from 'react';
-import { Wrench, X } from 'lucide-react';
+import { Search, Wrench, X } from 'lucide-react';
 import { PartitionEntry } from '../engine/partitions';
+import { LostPartitionScanMode } from '../engine/explorerTypes';
 
 interface LostPartitionsModalProps {
   lostPartitions: PartitionEntry[];
+  lostScanMode?: LostPartitionScanMode;
   canRestoreMbr?: boolean;
   restoreDisabledReason?: string;
   onInspectLostPartition: (partition: PartitionEntry) => void;
   onRestoreToMbr: (partition: PartitionEntry) => void;
+  onRunFullPartitionSearch?: () => void;
   onClose: () => void;
 }
 
 export const LostPartitionsModal: React.FC<LostPartitionsModalProps> = ({
   lostPartitions,
+  lostScanMode = 'adaptive',
   canRestoreMbr = true,
   restoreDisabledReason,
   onInspectLostPartition,
   onRestoreToMbr,
+  onRunFullPartitionSearch,
   onClose,
 }) => {
   if (lostPartitions.length === 0) return null;
@@ -29,7 +34,7 @@ export const LostPartitionsModal: React.FC<LostPartitionsModalProps> = ({
       aria-modal="true"
       aria-labelledby="lost-partitions-title"
     >
-      <div className="w-full max-w-[440px] rounded-lg bg-[#222630] border border-[#343A48] shadow-2xl overflow-hidden animate-modal-in relative">
+      <div className="w-full max-w-[460px] rounded-lg bg-[#222630] border border-[#343A48] shadow-2xl overflow-hidden animate-modal-in relative">
         <button
           type="button"
           onClick={onClose}
@@ -47,8 +52,8 @@ export const LostPartitionsModal: React.FC<LostPartitionsModalProps> = ({
             <p className="text-xs text-slate-400 leading-relaxed">
               Detected {lostPartitions.length} unmapped filesystem
               {lostPartitions.length > 1 ? 's' : ''} (
-              {lostPartitions.map((p) => p.detectedFs?.filesystem ?? p.typeName).join(', ')}). We
-              recommend checking and recovering your found data.
+              {lostPartitions.map((p) => p.detectedFs?.filesystem ?? p.typeName).join(', ')}) via{' '}
+              {lostScanMode === 'full' ? 'Full Sequential Surface Scan' : 'Adaptive Sweep + Backup GPT'}.
             </p>
           </div>
 
@@ -88,14 +93,14 @@ export const LostPartitionsModal: React.FC<LostPartitionsModalProps> = ({
             >
               Got it
             </button>
-            <div className="flex items-center gap-3 text-[11px]">
+            <div className="flex flex-wrap items-center justify-center gap-3 text-[11px]">
               <button
                 type="button"
                 onClick={() => {
                   onInspectLostPartition(primaryLost);
                   onClose();
                 }}
-                className="text-slate-300 hover:text-white hover:underline"
+                className="text-slate-300 hover:text-white hover:underline whitespace-nowrap"
               >
                 Inspect in Path View
               </button>
@@ -108,7 +113,7 @@ export const LostPartitionsModal: React.FC<LostPartitionsModalProps> = ({
                       onRestoreToMbr(primaryLost);
                       onClose();
                     }}
-                    className="inline-flex items-center gap-1 text-[#60A5FA] hover:underline"
+                    className="inline-flex items-center gap-1 text-[#60A5FA] hover:underline whitespace-nowrap"
                   >
                     <Wrench className="w-3 h-3" />
                     Restore Partition to MBR
@@ -119,6 +124,22 @@ export const LostPartitionsModal: React.FC<LostPartitionsModalProps> = ({
                   · {restoreDisabledReason}
                 </span>
               ) : null}
+              {onRunFullPartitionSearch && lostScanMode !== 'full' && (
+                <>
+                  <span className="text-slate-600">·</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onRunFullPartitionSearch();
+                      onClose();
+                    }}
+                    className="inline-flex items-center gap-1 text-amber-300 hover:underline whitespace-nowrap"
+                  >
+                    <Search className="w-3 h-3" />
+                    Run Full Sequential Surface Scan
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>

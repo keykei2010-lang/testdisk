@@ -26,6 +26,7 @@ import {
   resolvePreferredExtension,
 } from '../engine/recoveryHealth';
 import { useMediaUrl } from '../utils/useMediaUrl';
+import { fetchPreviewBytes, peekPreviewCache } from '../utils/previewCache';
 import { HexViewer } from './HexViewer';
 
 interface ExplorerInspectorProps {
@@ -36,6 +37,7 @@ interface ExplorerInspectorProps {
   scannedDevicePath?: string | null;
   onRestorePartitionToMbr: (partition: PartitionEntry) => void;
   onRepairFile: (item: ExplorerFileItem, referenceBytes?: Uint8Array) => Promise<void> | void;
+  onUpdateFileItem?: (id: string, patch: Partial<ExplorerFileItem>) => void;
   onNotifyError?: (message: string) => void;
   onBitLockerUnlocked?: () => void;
   lightboxOpen: boolean;
@@ -60,6 +62,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
   scannedDevicePath,
   onRestorePartitionToMbr,
   onRepairFile,
+  onUpdateFileItem,
   onNotifyError,
   onBitLockerUnlocked,
   lightboxOpen,
@@ -163,6 +166,8 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     result: VideoPreviewResult | null;
   } | null>(null);
 
+  const lastProbedVideoKeyRef = useRef<string>('');
+
   useEffect(() => {
     if (!showHex || focusedFile || !desktop || !scannedDevicePath) return;
     const secSize = analysis.sectorSize || 512;
@@ -170,8 +175,17 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     if (offset + secSize <= diskBytes.length) return;
     const reqKey = `${scannedDevicePath}:${offset}:${secSize}`;
     let active = true;
-    desktop
-      .readDiskBytes(scannedDevicePath, offset, secSize, undefined, undefined, secSize)
+    fetchPreviewBytes(
+      {
+        priority: 'inspector',
+        devicePath: scannedDevicePath,
+        offset,
+        maxBytes: secSize,
+        kind: 'native-device',
+        sectorSize: secSize,
+      },
+      desktop,
+    )
       .then((bytes) => {
         if (!active || !bytes || bytes.length === 0) return;
         setRemoteSectorState({ key: reqKey, bytes });
@@ -182,67 +196,171 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     };
   }, [showHex, focusedFile, desktop, scannedDevicePath, inspectLba, analysis.sectorSize, diskBytes.length]);
 
+  const focusedId = focusedFile?.id;
+  const focusedFamily = focusedFile?.family;
+  const focusedRepaired = focusedFile?.repaired;
+  const focusedDataLen = focusedFile?.data.byteLength ?? 0;
+  const focusedRefKind = focusedFile?.sourceRef?.kind;
+  const focusedRefPath = focusedFile?.sourceRef?.devicePath;
+  const focusedTskInode = focusedFile?.sourceRef?.tskInode;
+  const focusedTskOffset = focusedFile?.sourceRef?.tskOffset;
+  const focusedSectorSize = focusedFile?.sourceRef?.sectorSize;
+  const hydratedBytesForFocused =
+    focusedId && hydratedPreviewState?.fileId === focusedId ? hydratedPreviewState.bytes : undefined;
+
   useEffect(() => {
-    if (!desktop || !focusedFile || focusedFile.family !== 'Videos') return;
+    if (!desktop || !focusedId || focusedFamily !== 'Videos') return;
     const vidData =
-      focusedFile.data.byteLength > 0
-        ? focusedFile.data
-        : hydratedPreviewState?.fileId === focusedFile.id
-          ? hydratedPreviewState.bytes
-          : focusedFile.data;
-    let active = true;
-    const ref = focusedFile.sourceRef;
+      focusedDataLen > 0
+        ? focusedFile?.data
+        : hydratedBytesForFocused;
+    const probeKey =
+      focusedRefKind === 'native-file' && focusedRefPath
+        ? `${focusedId}:file:${focusedRefPath}:${focusedRepaired ? '1' : '0'}`
+        : focusedRefKind === 'native-tsk' && focusedRefPath
+          ? `${focusedId}:tsk:${focusedRefPath}:${focusedTskInode ?? ''}:${focusedTskOffset ?? 0}`
+          : vidData && vidData.byteLength > 0
+            ? `${focusedId}:buf:${vidData.byteLength}:${focusedRepaired ? '1' : '0'}`
+            : '';
+    if (!probeKey || lastProbedVideoKeyRef.current === probeKey) return;
+
     const params =
-      ref?.kind === 'native-file' && ref.devicePath
-        ? { filePath: ref.devicePath }
-        : ref?.kind === 'native-tsk' && ref.devicePath
+      focusedRefKind === 'native-file' && focusedRefPath
+        ? { filePath: focusedRefPath }
+        : focusedRefKind === 'native-tsk' && focusedRefPath
           ? {
-              devicePath: ref.devicePath,
-              tskInode: ref.tskInode,
-              tskOffset: ref.tskOffset,
-              sectorSize: ref.sectorSize,
+              devicePath: focusedRefPath,
+              tskInode: focusedTskInode,
+              tskOffset: focusedTskOffset,
+              sectorSize: focusedSectorSize,
             }
-          : vidData.byteLength > 0
+          : vidData && vidData.byteLength > 0
             ? { buffer: vidData }
             : null;
     if (!params) return;
 
+    lastProbedVideoKeyRef.current = probeKey;
+    let active = true;
     desktop
       .probeVideoPreview(params)
       .then((res) => {
         if (!active) return;
-        setVideoProbeState({ fileId: focusedFile.id, result: res });
+        setVideoProbeState({ fileId: focusedId, result: res });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active && lastProbedVideoKeyRef.current === probeKey) {
+          lastProbedVideoKeyRef.current = '';
+        }
+      });
 
     return () => {
       active = false;
     };
-  }, [desktop, focusedFile, hydratedPreviewState]);
+  }, [
+    desktop,
+    focusedId,
+    focusedFamily,
+    focusedRepaired,
+    focusedDataLen,
+    focusedFile,
+    focusedRefKind,
+    focusedRefPath,
+    focusedTskInode,
+    focusedTskOffset,
+    focusedSectorSize,
+    hydratedBytesForFocused,
+  ]);
 
   useEffect(() => {
-    if (!desktop || !focusedFile || focusedFile.data.length > 0) return;
+    if (!desktop || !focusedFile) return;
     const ref = focusedFile.sourceRef;
     if (!ref?.devicePath) return;
+
+    let active = true;
+    const needsOnDemandCrc =
+      (focusedFile.discoveryCrc32 === undefined || focusedFile.discoveryCrc32 === null) &&
+      !focusedFile.ntfsCompressed &&
+      Boolean(desktop.hydrateEntrySample) &&
+      (ref.kind === 'native-file' ||
+        ref.kind === 'native-device' ||
+        ref.kind === 'native-runs' ||
+        ref.kind === 'native-tsk');
+
+    if (needsOnDemandCrc && desktop.hydrateEntrySample) {
+      desktop
+        .hydrateEntrySample({
+          devicePath: ref.devicePath,
+          offset: ref.offset,
+          size: ref.size,
+          runs: ref.runs,
+          sectorSize: ref.sectorSize,
+          tskInode: ref.tskInode,
+          tskOffset: ref.tskOffset,
+        })
+        .then((hyd) => {
+          if (!active || !hyd) return;
+          if (hyd.discoveryCrc32 !== undefined && hyd.discoveryCrc32 !== null) {
+            onUpdateFileItem?.(focusedFile.id, {
+              discoveryCrc32: hyd.discoveryCrc32,
+              ...(hyd.headerSample && hyd.headerSample.byteLength > 0 && focusedFile.data.length === 0
+                ? { data: hyd.headerSample }
+                : {}),
+            });
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (focusedFile.data.length > 0) {
+      return () => {
+        active = false;
+      };
+    }
+
     const isTextPreviewExt = [
       'pdf', 'txt', 'json', 'xml', 'svg', 'html', 'htm', 'eml',
       'aepx', 'rpy', 'py', 'ini', 'sql', 'csv', 'rtf', 'md', 'log',
     ].includes(focusedFile.extension.toLowerCase());
-    if (!showHex && !lightboxOpen && !isPreviewMedia && !isTextPreviewExt) return;
+    if (!showHex && !lightboxOpen && !isPreviewMedia && !isTextPreviewExt) {
+      return () => {
+        active = false;
+      };
+    }
+
     const wantLen = isPreviewMedia
       ? Math.max(4096, Math.min(focusedFile.size || 65536, 4 * 1024 * 1024))
       : Math.max(4096, Math.min(focusedFile.size || 65536, 65536));
-    let active = true;
-    desktop
-      .readDiskBytes(
-        ref.devicePath,
-        ref.kind === 'native-file' ? 0 : ref.offset,
-        wantLen,
-        ref.tskInode,
-        ref.tskOffset,
-        ref.sectorSize,
-        ref.runs,
-      )
+    const cacheQuery = {
+      devicePath: ref.devicePath,
+      offset: ref.offset,
+      maxBytes: wantLen,
+      kind: ref.kind,
+      runs: ref.runs,
+      tskInode: ref.tskInode,
+      tskOffset: ref.tskOffset,
+      sectorSize: ref.sectorSize,
+      ntfsCompressed: focusedFile.ntfsCompressed,
+      compressedRuns: ref.compressedRuns,
+      volStart: ref.volStart,
+      clusterBytes: ref.clusterBytes,
+    };
+    const cached = peekPreviewCache(cacheQuery);
+    if (cached && cached.byteLength > 0) {
+      queueMicrotask(() => {
+        if (active) setHydratedPreviewState({ fileId: focusedFile.id, bytes: cached });
+      });
+      return () => {
+        active = false;
+      };
+    }
+
+    fetchPreviewBytes(
+      {
+        priority: 'inspector',
+        ...cacheQuery,
+      },
+      desktop,
+    )
       .then((bytes) => {
         if (!active || bytes.length === 0) return;
         setHydratedPreviewState({ fileId: focusedFile.id, bytes });
@@ -251,7 +369,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     return () => {
       active = false;
     };
-  }, [showHex, lightboxOpen, isPreviewMedia, desktop, focusedFile]);
+  }, [showHex, lightboxOpen, isPreviewMedia, desktop, focusedFile, onUpdateFileItem]);
 
   useEffect(() => {
     if (!lightboxOpen) return;
@@ -287,6 +405,10 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
             offset: item.sourceRef.offset,
             size: item.sourceRef.size,
             runs: item.sourceRef.runs,
+            compressedRuns: item.sourceRef.compressedRuns,
+            compressionUnitClusters: item.sourceRef.compressionUnitClusters,
+            volStart: item.sourceRef.volStart,
+            clusterBytes: item.sourceRef.clusterBytes,
             tskInode: item.sourceRef.tskInode,
             tskOffset: item.sourceRef.tskOffset,
             sectorSize: item.sourceRef.sectorSize,
@@ -714,14 +836,21 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
                 </div>
               )}
 
-              {focusedFile.discoveryCrc32 !== undefined && (
+              {(focusedFile.discoveryCrc32 !== undefined && focusedFile.discoveryCrc32 !== null) ? (
                 <div>
                   <div className="text-slate-400 text-[11px]">64 KiB Discovery CRC-32</div>
                   <div className="text-emerald-300 font-mono mt-0.5 tabular-nums">
                     0x{focusedFile.discoveryCrc32.toString(16).padStart(8, '0').toUpperCase()}
                   </div>
                 </div>
-              )}
+              ) : focusedFile.sourceRef?.kind?.startsWith('native-') && !focusedFile.ntfsCompressed ? (
+                <div>
+                  <div className="text-slate-400 text-[11px]">64 KiB Discovery CRC-32</div>
+                  <div className="text-slate-400 text-[11px] mt-0.5">
+                    Pending (verifies on preview or save)
+                  </div>
+                </div>
+              ) : null}
 
               {focusedFile.sourceRef?.kind === 'native-tsk' && focusedFile.sourceRef.tskInode && (
                 <div>

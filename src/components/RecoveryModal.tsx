@@ -274,6 +274,10 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
               offset: item.sourceRef?.offset ?? 0,
               size: item.sourceRef?.size ?? item.size,
               runs: item.sourceRef?.runs,
+              compressedRuns: item.sourceRef?.compressedRuns,
+              compressionUnitClusters: item.sourceRef?.compressionUnitClusters,
+              volStart: item.sourceRef?.volStart,
+              clusterBytes: item.sourceRef?.clusterBytes,
               tskInode: item.sourceRef?.tskInode,
               tskOffset: item.sourceRef?.tskOffset,
               sectorSize: item.sourceRef?.sectorSize,
@@ -391,7 +395,11 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
             continue;
           }
 
-          if (item.discoveryCrc32 !== undefined && untouchedPayload.length > 0) {
+          if (
+            item.discoveryCrc32 !== undefined &&
+            item.discoveryCrc32 !== null &&
+            untouchedPayload.length > 0
+          ) {
             const actualHeadCrc =
               computeCrc32(untouchedPayload, 0, Math.min(65536, untouchedPayload.length)) >>> 0;
             if (actualHeadCrc !== (item.discoveryCrc32 >>> 0)) {
@@ -545,6 +553,27 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
             itemBadSectors += res.badSectors;
           } else if (
             desktop &&
+            item.ntfsCompressed &&
+            item.sourceRef?.devicePath &&
+            item.sourceRef.compressedRuns &&
+            item.sourceRef.compressedRuns.length > 0 &&
+            (item.sourceRef.clusterBytes ?? 0) > 0
+          ) {
+            payload = await desktop.readDiskBytes(
+              item.sourceRef.devicePath,
+              item.sourceRef.offset,
+              Math.min(item.size || MAX_IN_MEMORY_ZIP_BYTES, MAX_IN_MEMORY_ZIP_BYTES),
+              undefined,
+              undefined,
+              item.sourceRef.sectorSize,
+              item.sourceRef.runs,
+              true,
+              item.sourceRef.compressedRuns,
+              item.sourceRef.volStart,
+              item.sourceRef.clusterBytes,
+            );
+          } else if (
+            desktop &&
             item.sourceRef?.kind === 'native-runs' &&
             item.sourceRef.devicePath &&
             item.sourceRef.runs &&
@@ -627,7 +656,12 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
           continue;
         }
 
-        if (item.discoveryCrc32 !== undefined && payload.length > 0) {
+        if (
+          item.discoveryCrc32 !== undefined &&
+          item.discoveryCrc32 !== null &&
+          !item.ntfsCompressed &&
+          payload.length > 0
+        ) {
           const actualHeadCrc = computeCrc32(payload, 0, Math.min(65536, payload.length)) >>> 0;
           if (actualHeadCrc !== (item.discoveryCrc32 >>> 0)) {
             zipFailures.push({
@@ -998,8 +1032,9 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
             <div className="flex items-start gap-2 text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-md px-3 py-2">
               <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
               <span>
-                Selection includes NTFS-compressed or EFS-encrypted records — raw cluster streams
-                are exported without decompression or EFS decryption and logged in the audit report.
+                Selection includes NTFS-compressed (LZNT1) or EFS-encrypted records — LZNT1
+                streams decompress automatically on export (with live OS copy fallback when
+                accessible), while locked EFS streams export raw with an audit warning.
               </span>
             </div>
           )}

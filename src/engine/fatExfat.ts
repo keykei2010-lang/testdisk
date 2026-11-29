@@ -50,7 +50,7 @@ function formatShortName83(entry: Uint8Array, isDeleted: boolean): string {
 }
 
 function isValidDosNameChar(c: number): boolean {
-  return c >= 0x20 && c <= 0x7e;
+  return c >= 0x20 && c !== 0x7f;
 }
 
 function readFat32ClusterBytes(

@@ -812,6 +812,13 @@ function repairMp4StreamingFileCjs(srcPath, dstPath, referenceBuf) {
           let steps = 0;
           while (pp + 6 <= span.end && steps < 48) {
             steps++;
+            if (
+              win.byteAt(pp) === 0x00 &&
+              win.byteAt(pp + 1) === 0x00 &&
+              (win.byteAt(pp + 2) === 0x01 || (win.byteAt(pp + 2) === 0x00 && win.byteAt(pp + 3) === 0x01))
+            ) {
+              break;
+            }
             const nl = win.readU32BE(pp);
             if (nl >= 2 && nl <= 4 * 1024 * 1024 && pp + 4 + nl <= span.end) {
               const b0 = win.byteAt(pp + 4);
@@ -849,9 +856,13 @@ function repairMp4StreamingFileCjs(srcPath, dstPath, referenceBuf) {
             }
           }
 
+          const isAnnexBStart =
+            win.byteAt(cur) === 0x00 &&
+            win.byteAt(cur + 1) === 0x00 &&
+            (win.byteAt(cur + 2) === 0x01 || (win.byteAt(cur + 2) === 0x00 && win.byteAt(cur + 3) === 0x01));
           const nalLen = win.readU32BE(cur);
           const maxLen = Math.min(16 * 1024 * 1024, span.end - cur - 4);
-          if (nalLen >= 1 && nalLen <= maxLen) {
+          if (!isAnnexBStart && nalLen >= 1 && nalLen <= maxLen) {
             const b0 = win.byteAt(cur + 4);
             const forbidden = (b0 & 0x80) !== 0;
             if (!forbidden && codec === 'hevc' && nalLen >= 2) {
@@ -1217,18 +1228,81 @@ function inspectJpegCjs(buf) {
   return { hasSoi, hasDqt, hasSof, hasDht, hasSos, hasEoi, sosOffset, entropyStart, sofOffset, width, height };
 }
 
+function findEmbeddedJpegEndCjs(buf, start, maxEnd) {
+  let p = start + 2;
+  let inSos = false;
+  while (p + 1 < maxEnd) {
+    if (!inSos) {
+      if (buf[p] !== 0xff) {
+        return -1;
+      }
+      while (p + 1 < maxEnd && buf[p + 1] === 0xff) p++;
+      if (p + 1 >= maxEnd) return -1;
+      const marker = buf[p + 1];
+      if (marker === 0x00) return -1;
+      if (marker === 0xd9) return p + 2;
+      if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+        p += 2;
+        continue;
+      }
+      if (p + 4 > maxEnd) return -1;
+      const segLen = buf.readUInt16BE(p + 2);
+      if (segLen < 2 || p + 2 + segLen > maxEnd) return -1;
+      p += 2 + segLen;
+      if (marker === 0xda) {
+        inSos = true;
+      }
+    } else {
+      if (buf[p] !== 0xff) {
+        p++;
+        continue;
+      }
+      const next = buf[p + 1];
+      if (next === 0x00 || (next >= 0xd0 && next <= 0xd7) || next === 0xff) {
+        p += next === 0xff ? 1 : 2;
+        continue;
+      }
+      if (next === 0xd9) {
+        return p + 2;
+      }
+      if (next === 0xc4 || next === 0xdb || next === 0xdd || next === 0xda) {
+        if (next === 0xda) {
+          if (p + 4 > maxEnd) return -1;
+          const segLen = buf.readUInt16BE(p + 2);
+          if (segLen < 2 || p + 2 + segLen > maxEnd) return -1;
+          p += 2 + segLen;
+          continue;
+        }
+        if (p + 4 > maxEnd) return -1;
+        const segLen = buf.readUInt16BE(p + 2);
+        if (segLen < 2 || p + 2 + segLen > maxEnd) return -1;
+        p += 2 + segLen;
+        continue;
+      }
+      p += 2;
+    }
+  }
+  return -1;
+}
+
 function extractEmbeddedJpegCjs(buf, skipZero = true) {
   let best = null;
   for (let i = skipZero ? 2 : 0; i + 16 < buf.length; i++) {
     if (buf[i] === 0xff && buf[i + 1] === 0xd8 && buf[i + 2] === 0xff && [0xe0, 0xe1, 0xdb, 0xc0, 0xc4].includes(buf[i + 3])) {
-      const maxEnd = Math.min(buf.length - 1, i + 16 * 1024 * 1024);
-      for (let j = i + 16; j < maxEnd; j++) {
-        if (buf[j] === 0xff && buf[j + 1] === 0xd9) {
-          const sl = buf.subarray(i, j + 2);
-          if (sl.length >= 256 && (!best || sl.length > best.length)) best = Buffer.from(sl);
-          i = j + 1;
-          break;
+      const maxEnd = Math.min(buf.length, i + 16 * 1024 * 1024);
+      let endOff = findEmbeddedJpegEndCjs(buf, i, maxEnd);
+      if (endOff < 0) {
+        for (let j = i + 16; j + 1 < maxEnd; j++) {
+          if (buf[j] === 0xff && buf[j + 1] === 0xd9) {
+            endOff = j + 2;
+            break;
+          }
         }
+      }
+      if (endOff > i) {
+        const sl = buf.subarray(i, endOff);
+        if (sl.length >= 256 && (!best || sl.length > best.length)) best = Buffer.from(sl);
+        i = endOff - 1;
       }
     }
   }
@@ -1602,17 +1676,57 @@ function buildStitchedCandidateFilenameCjs(entry, ext) {
   return ext ? `${rawName}_stitched.${ext}` : `${rawName}_stitched`;
 }
 
+function createBufferedSpanReaderCjs(fd, sectorSize, limitBytes, cacheSize = 4 * 1024 * 1024) {
+  const sec = normalizeSectorSize(sectorSize);
+  const alignedCacheSize = Math.max(sec * 16, Math.floor(cacheSize / sec) * sec);
+  const cacheBuf = Buffer.allocUnsafe(alignedCacheSize);
+  let cacheStart = -1;
+  let cacheValid = 0;
+
+  return {
+    readSlice(offset, len) {
+      if (offset < 0 || len <= 0 || offset >= limitBytes) return { slice: Buffer.alloc(0), error: null };
+      const want = Math.min(len, limitBytes - offset);
+      if (cacheStart >= 0 && offset >= cacheStart && offset + want <= cacheStart + cacheValid) {
+        const rel = offset - cacheStart;
+        return { slice: cacheBuf.subarray(rel, rel + want), error: null };
+      }
+      const alignedOff = Math.floor(offset / sec) * sec;
+      const maxWindow = Math.min(alignedCacheSize, Math.max(sec, limitBytes - alignedOff));
+      const alignedWindow = Math.ceil(Math.min(alignedCacheSize, Math.max(maxWindow, (offset - alignedOff) + want)) / sec) * sec;
+      const toRead = Math.min(alignedCacheSize, alignedWindow);
+      try {
+        const n = readAlignedSync(fd, cacheBuf, 0, toRead, alignedOff, sec);
+        cacheStart = alignedOff;
+        cacheValid = n;
+        if (offset >= cacheStart && offset < cacheStart + cacheValid) {
+          const rel = offset - cacheStart;
+          const avail = Math.min(want, cacheValid - rel);
+          return { slice: cacheBuf.subarray(rel, rel + avail), error: null };
+        }
+        return { slice: Buffer.alloc(0), error: null };
+      } catch (err) {
+        cacheStart = -1;
+        cacheValid = 0;
+        return { slice: Buffer.alloc(0), error: err };
+      }
+    },
+  };
+}
+
 /**
  * Streaming fd-based fragmented/interleaved video reassembly after Stage 2 worker carving.
+ * Uses a 4 MiB sequential sliding cache instead of per-cluster unbuffered syscalls.
  * Leaves intact/complete videos untouched and emits multi-extent reassemblies as separate candidates.
  */
-function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockSize = 4096) {
+function stitchFragmentedVideosFromFdCoreCjs(devicePath, results, limitBytes, blockSize = 4096, options = {}) {
   if (!devicePath || !Array.isArray(results) || results.length === 0) return [];
   const nonVideoRanges = results
     .filter((r) => !['mp4', 'mov', 'm4v', '3gp'].includes(String(r.extensionHint || '').toLowerCase()))
     .map((r) => ({ start: r.offset || 0, end: (r.offset || 0) + Math.max(512, r.size || 0) }));
   const insideNonVid = (off) => nonVideoRanges.some((rg) => off >= rg.start && off < rg.end);
   const existingIds = new Set(results.map((r) => r.id).filter(Boolean));
+  const scanState = options.scanState || null;
 
   let fd;
   const stitchedCandidates = [];
@@ -1620,8 +1734,10 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
     fd = fs.openSync(devicePath, 'r');
     const sectorSize = detectSectorSizeSync(fd);
     const step = Math.max(normalizeSectorSize(sectorSize), Math.floor(blockSize / 512) * 512);
-    const secBuf = Buffer.allocUnsafe(step);
+    const reader = createBufferedSpanReaderCjs(fd, sectorSize, limitBytes, 4 * 1024 * 1024);
+
     for (const entry of results) {
+      if (scanState?.cancelled) break;
       const ext = String(entry.extensionHint || '').toLowerCase();
       if ((entry.sourceKind !== 'carved' && entry.sourceKind !== 'native-device') || !['mp4', 'mov', 'm4v', '3gp'].includes(ext)) continue;
       if (String(entry.id || '').endsWith('-stitched') || (Array.isArray(entry.runs) && entry.runs.length > 1)) continue;
@@ -1644,14 +1760,10 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
 
       for (let pos = baseOff + step; pos + step <= declaredEnd; pos += step) {
         if (insideNonVid(pos)) { interrupted = true; break; }
-        let n = 0;
-        try {
-          n = readAlignedSync(fd, secBuf, 0, step, pos, sectorSize);
-        } catch {
-          n = 0;
-        }
+        const rd = reader.readSlice(pos, step);
+        const slice = rd.slice;
+        const n = slice.length;
         if (n < 64) { interrupted = true; break; }
-        const slice = secBuf.subarray(0, n);
         if (isForeignHeaderCjs(slice, 0)) { interrupted = true; break; }
         let zeros = 0;
         for (let i = 0; i < n; i++) if (slice[i] === 0) zeros++;
@@ -1677,16 +1789,9 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
           if (activeStart !== -1) { runs.push({ offset: activeStart, length: activeEnd - activeStart }); activeStart = -1; }
           continue;
         }
-        let n = 0;
-        let sectorErr = null;
-        try {
-          n = readAlignedSync(fd, secBuf, 0, step, pos, sectorSize);
-        } catch (err) {
-          sectorErr = err;
-          n = 0;
-        }
-        if (sectorErr) {
-          if (FATAL_IO_ERRNOS && FATAL_IO_ERRNOS.has(sectorErr.code)) break;
+        const rd = reader.readSlice(pos, step);
+        if (rd.error) {
+          if (FATAL_IO_ERRNOS && FATAL_IO_ERRNOS.has(rd.error.code)) break;
           if (activeStart !== -1) {
             runs.push({ offset: activeStart, length: activeEnd - activeStart });
             activeStart = -1;
@@ -1696,9 +1801,11 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
           if (badReadStreak >= 32) break;
           continue;
         }
+        const slice = rd.slice;
+        const n = slice.length;
         if (n < 64) break;
         badReadStreak = 0;
-        const probe = scoreVideoClusterCjs(secBuf.subarray(0, n));
+        const probe = scoreVideoClusterCjs(slice);
         if (probe.isVideo) {
           if (activeStart === -1) activeStart = pos;
           activeEnd = pos + n;
@@ -1751,11 +1858,187 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
           truncated: !sawMoovAtEnd,
           status: sawMoovAtEnd ? 'OK' : 'OK_TRUNCATED',
           headerSample: new Uint8Array(hdrBuf.buffer, hdrBuf.byteOffset, hPos),
-          discoveryCrc32: computeCrc32Cjs(hdrBuf, 0, hPos),
+          discoveryCrc32: hPos > 0 ? computeCrc32Cjs(hdrBuf, 0, hPos) : undefined,
           details: `${entry.details || `${ext.toUpperCase()} stream`} · stitched ${runs.length} non-contiguous fragments (extra candidate)`,
         };
         stitchedCandidates.push(stitchedEntry);
       }
+    }
+  } catch {
+    // ignore read error on closing handle
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+  return stitchedCandidates;
+}
+
+function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockSize = 4096) {
+  return stitchFragmentedVideosFromFdCoreCjs(devicePath, results, limitBytes, blockSize);
+}
+
+async function stitchFragmentedVideosFromFdAsyncCjs(devicePath, results, limitBytes, blockSize = 4096, scanState = null) {
+  if (!devicePath || !Array.isArray(results) || results.length === 0) return [];
+  const nonVideoRanges = results
+    .filter((r) => !['mp4', 'mov', 'm4v', '3gp'].includes(String(r.extensionHint || '').toLowerCase()))
+    .map((r) => ({ start: r.offset || 0, end: (r.offset || 0) + Math.max(512, r.size || 0) }));
+  const insideNonVid = (off) => nonVideoRanges.some((rg) => off >= rg.start && off < rg.end);
+  const existingIds = new Set(results.map((r) => r.id).filter(Boolean));
+
+  let fd;
+  const stitchedCandidates = [];
+  try {
+    fd = fs.openSync(devicePath, 'r');
+    const sectorSize = detectSectorSizeSync(fd);
+    const step = Math.max(normalizeSectorSize(sectorSize), Math.floor(blockSize / 512) * 512);
+    const reader = createBufferedSpanReaderCjs(fd, sectorSize, limitBytes, 4 * 1024 * 1024);
+    let stepOps = 0;
+
+    for (const entry of results) {
+      if (scanState?.cancelled) break;
+      while (scanState?.paused && !scanState.cancelled) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      if (scanState?.cancelled) break;
+
+      const ext = String(entry.extensionHint || '').toLowerCase();
+      if ((entry.sourceKind !== 'carved' && entry.sourceKind !== 'native-device') || !['mp4', 'mov', 'm4v', '3gp'].includes(ext)) continue;
+      if (String(entry.id || '').endsWith('-stitched') || (Array.isArray(entry.runs) && entry.runs.length > 1)) continue;
+
+      const isTruncatedCandidate = Boolean(entry.truncated) || entry.status === 'OK_TRUNCATED';
+      if (!isTruncatedCandidate) continue;
+
+      const baseOff = entry.offset || 0;
+      const declaredSize = entry.size || 0;
+      if (declaredSize < 512 || declaredSize > 512 * 1024 * 1024) continue;
+      const declaredEnd = Math.min(limitBytes, baseOff + declaredSize);
+
+      if (hasCompleteMoovInSpanCjs(fd, baseOff, declaredEnd, sectorSize)) {
+        continue;
+      }
+
+      const runs = [];
+      let frag1End = baseOff + step;
+      let interrupted = false;
+
+      for (let pos = baseOff + step; pos + step <= declaredEnd; pos += step) {
+        stepOps++;
+        if (stepOps % 512 === 0) {
+          await new Promise((r) => setImmediate(r));
+          if (scanState?.cancelled) break;
+        }
+        if (insideNonVid(pos)) { interrupted = true; break; }
+        const rd = reader.readSlice(pos, step);
+        const slice = rd.slice;
+        const n = slice.length;
+        if (n < 64) { interrupted = true; break; }
+        if (isForeignHeaderCjs(slice, 0)) { interrupted = true; break; }
+        let zeros = 0;
+        for (let i = 0; i < n; i++) if (slice[i] === 0) zeros++;
+        if (zeros / n > 0.94) { interrupted = true; break; }
+        frag1End = pos + n;
+      }
+      if (scanState?.cancelled) break;
+
+      if (!interrupted && declaredEnd < limitBytes && isTruncatedCandidate) {
+        interrupted = true;
+      }
+      if (!interrupted) continue;
+
+      runs.push({ offset: baseOff, length: Math.max(0, frag1End - baseOff) });
+      const searchStart = Math.ceil((frag1End + step) / step) * step;
+      const searchEnd = Math.min(limitBytes, searchStart + 32 * 1024 * 1024);
+      let activeStart = -1;
+      let activeEnd = -1;
+      let sawMoovAtEnd = false;
+
+      let badReadStreak = 0;
+      for (let pos = searchStart; pos + step <= searchEnd; pos += step) {
+        stepOps++;
+        if (stepOps % 512 === 0) {
+          await new Promise((r) => setImmediate(r));
+          if (scanState?.cancelled) break;
+        }
+        if (insideNonVid(pos)) {
+          if (activeStart !== -1) { runs.push({ offset: activeStart, length: activeEnd - activeStart }); activeStart = -1; }
+          continue;
+        }
+        const rd = reader.readSlice(pos, step);
+        if (rd.error) {
+          if (FATAL_IO_ERRNOS && FATAL_IO_ERRNOS.has(rd.error.code)) break;
+          if (activeStart !== -1) {
+            runs.push({ offset: activeStart, length: activeEnd - activeStart });
+            activeStart = -1;
+            if (runs.length >= 16) break;
+          }
+          badReadStreak++;
+          if (badReadStreak >= 32) break;
+          continue;
+        }
+        const slice = rd.slice;
+        const n = slice.length;
+        if (n < 64) break;
+        badReadStreak = 0;
+        const probe = scoreVideoClusterCjs(slice);
+        if (probe.isVideo) {
+          if (activeStart === -1) activeStart = pos;
+          activeEnd = pos + n;
+          if (probe.hasMoovEnd) {
+            sawMoovAtEnd = true;
+            runs.push({ offset: activeStart, length: activeEnd - activeStart });
+            activeStart = -1;
+            break;
+          }
+        } else if (activeStart !== -1) {
+          runs.push({ offset: activeStart, length: activeEnd - activeStart });
+          activeStart = -1;
+          if (runs.length >= 16) break;
+        }
+      }
+      if (scanState?.cancelled) break;
+      if (activeStart !== -1) runs.push({ offset: activeStart, length: activeEnd - activeStart });
+
+      if (runs.length > 1) {
+        const totalSize = runs.reduce((s, r) => s + r.length, 0);
+        const sampleTarget = Math.min(65536, totalSize);
+        const hdrBuf = Buffer.allocUnsafe(sampleTarget);
+        let hPos = 0;
+        for (const r of runs) {
+          if (hPos >= sampleTarget) break;
+          const want = Math.min(r.length, sampleTarget - hPos);
+          if (want <= 0) continue;
+          let rn = 0;
+          if (r.offset >= 0) {
+            try {
+              rn = readAlignedSync(fd, hdrBuf, hPos, want, r.offset, sectorSize);
+            } catch {
+              rn = 0;
+            }
+          }
+          if (rn < want) hdrBuf.fill(0, hPos + Math.max(0, rn), hPos + want);
+          hPos += want;
+        }
+
+        let candidateId = `${entry.id || `drv-${baseOff}-${ext}`}-stitched`;
+        while (existingIds.has(candidateId)) candidateId = `${candidateId}-extra`;
+        existingIds.add(candidateId);
+
+        stitchedCandidates.push({
+          ...entry,
+          id: candidateId,
+          filename: buildStitchedCandidateFilenameCjs(entry, ext),
+          runs,
+          size: totalSize,
+          calculatedSize: totalSize,
+          truncated: !sawMoovAtEnd,
+          status: sawMoovAtEnd ? 'OK' : 'OK_TRUNCATED',
+          headerSample: new Uint8Array(hdrBuf.buffer, hdrBuf.byteOffset, hPos),
+          discoveryCrc32: hPos > 0 ? computeCrc32Cjs(hdrBuf, 0, hPos) : undefined,
+          details: `${entry.details || `${ext.toUpperCase()} stream`} · stitched ${runs.length} non-contiguous fragments (extra candidate)`,
+        });
+      }
+      await new Promise((r) => setImmediate(r));
     }
   } catch {
     // ignore read error on closing handle
@@ -1774,4 +2057,5 @@ module.exports = {
   repairAviBufferCjs,
   extractEmbeddedJpegCjs,
   stitchFragmentedVideosFromFdCjs,
+  stitchFragmentedVideosFromFdAsyncCjs,
 };

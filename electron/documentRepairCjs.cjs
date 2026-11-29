@@ -22,28 +22,118 @@ function crc32Cjs(buf, start = 0, len = buf.length - start) {
 
 function closeTruncatedXmlOrHtmlCjs(rawText, isHtml = false) {
   let text = rawText.replace(/\0+$/g, '');
-  const lastLt = text.lastIndexOf('<');
-  const lastGt = text.lastIndexOf('>');
-  if (lastLt > lastGt && lastLt !== -1) text = text.slice(0, lastLt);
+  let i = 0;
+  let openTagStart = -1;
+  let inQuote = '';
+  while (i < text.length) {
+    const ch = text[i];
+    if (openTagStart >= 0) {
+      if (inQuote) {
+        if (ch === inQuote) inQuote = '';
+      } else if (ch === '"' || ch === "'") {
+        inQuote = ch;
+      } else if (ch === '>') {
+        openTagStart = -1;
+      }
+      i++;
+    } else if (ch === '<') {
+      if (text.startsWith('<!--', i)) {
+        const end = text.indexOf('-->', i + 4);
+        if (end < 0) {
+          text = text.slice(0, i);
+          break;
+        }
+        i = end + 3;
+      } else if (text.startsWith('<![CDATA[', i)) {
+        const end = text.indexOf(']]>', i + 9);
+        if (end < 0) {
+          text = text.slice(0, i);
+          break;
+        }
+        i = end + 3;
+      } else {
+        openTagStart = i;
+        inQuote = '';
+        i++;
+      }
+    } else {
+      i++;
+    }
+  }
+  if (openTagStart >= 0) {
+    text = text.slice(0, openTagStart);
+  }
+
   const voidTags = isHtml
     ? new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
     : new Set();
   const stack = [];
-  const tagRe = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<![^>]*>|<\/?\s*([A-Za-z_][\w:.-]*)([^>]*)>/g;
-  let m;
-  while ((m = tagRe.exec(text)) !== null) {
-    const full = m[0];
-    const name = m[1];
-    if (!name) continue;
-    if (full.startsWith('</')) {
-      const idx = stack.lastIndexOf(name);
-      if (idx !== -1) stack.splice(idx, 1);
-    } else if (!full.endsWith('/>') && !voidTags.has(name.toLowerCase())) {
-      stack.push(name);
+  i = 0;
+  while (i < text.length) {
+    const lt = text.indexOf('<', i);
+    if (lt < 0) break;
+    if (text.startsWith('<!--', lt)) {
+      const end = text.indexOf('-->', lt + 4);
+      if (end < 0) break;
+      i = end + 3;
+      continue;
     }
+    if (text.startsWith('<![CDATA[', lt)) {
+      const end = text.indexOf(']]>', lt + 9);
+      if (end < 0) break;
+      i = end + 3;
+      continue;
+    }
+    if (text.startsWith('<?', lt)) {
+      const end = text.indexOf('?>', lt + 2);
+      if (end < 0) break;
+      i = end + 2;
+      continue;
+    }
+    if (text.startsWith('<!', lt)) {
+      const end = text.indexOf('>', lt + 2);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    let j = lt + 1;
+    let q = '';
+    while (j < text.length) {
+      const ch = text[j];
+      if (q) {
+        if (ch === q) q = '';
+      } else if (ch === '"' || ch === "'") {
+        q = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      j++;
+    }
+    if (j >= text.length) break;
+    const inner = text.slice(lt + 1, j);
+    const isClosing = /^\s*\//.test(inner);
+    const isSelfClosing = /\/\s*$/.test(inner);
+    const nameMatch = inner.match(/^\s*\/?\s*([A-Za-z_][\w:.-]*)/);
+    if (nameMatch) {
+      const name = nameMatch[1];
+      if (isClosing) {
+        const needle = isHtml ? name.toLowerCase() : name;
+        let idx = -1;
+        for (let k = stack.length - 1; k >= 0; k--) {
+          if ((isHtml ? stack[k].toLowerCase() : stack[k]) === needle) {
+            idx = k;
+            break;
+          }
+        }
+        if (idx !== -1) stack.splice(idx, 1);
+      } else if (!isSelfClosing && !voidTags.has(name.toLowerCase())) {
+        stack.push(name);
+      }
+    }
+    i = j + 1;
   }
   if (stack.length === 0) return { text, closedCount: 0 };
-  const closing = stack.reverse().map((t) => `</${t}>`).join('');
+  const closing = [...stack].reverse().map((t) => `</${t}>`).join('');
   return { text: `${text}${closing}`, closedCount: stack.length };
 }
 
@@ -196,8 +286,9 @@ function repairZipContainerCjs(raw, ext = 'zip') {
   const cdBuf = Buffer.concat(cdChunks);
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
+  const eocdCount = Math.min(0xffff, entries.length);
+  eocd.writeUInt16LE(eocdCount, 8);
+  eocd.writeUInt16LE(eocdCount, 10);
   eocd.writeUInt32LE(cdBuf.length >>> 0, 12);
   eocd.writeUInt32LE(cdStart >>> 0, 16);
 
@@ -449,7 +540,13 @@ function repairStructuredTextCjs(raw, ext) {
       let rep = esc ? text.slice(0, -1) : text;
       if (inStr) rep += '"';
       rep = rep.replace(/,\s*$/, '');
-      if (stack.length > 0) rep = rep.replace(/,?\s*"[^"]*"\s*:\s*$/, '') + stack.reverse().join('');
+      if (stack.length > 0) {
+        if (stack[stack.length - 1] === '}') {
+          rep = rep.replace(/,?\s*"[^"]*"\s*:\s*$/, '');
+          rep = rep.replace(/,\s*"[^"]*"\s*$/, '');
+        }
+        rep = rep + [...stack].reverse().join('');
+      }
       try {
         JSON.parse(rep);
         return {
@@ -545,6 +642,7 @@ function repairNonMediaBufferCjs(ext, raw) {
 }
 
 module.exports = {
+  closeTruncatedXmlOrHtmlCjs,
   repairZipContainerCjs,
   repairAepCjs,
   repairSqliteCjs,

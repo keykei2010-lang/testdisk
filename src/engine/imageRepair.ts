@@ -162,6 +162,42 @@ export function inspectJpegStructure(data: Uint8Array): JpegHeaderScanInfo {
  * Extracts the largest intact embedded JPEG stream (e.g. EXIF APP1 thumbnail inside a damaged JPEG,
  * or full-resolution JPEG preview inside CR2/CR3/NEF/ARW/DNG/TIFF Camera RAW containers).
  */
+function findJpegEndMarkerAware(data: Uint8Array, start: number, maxEnd: number): number {
+  let p = start + 2;
+  let inEntropy = false;
+  while (p + 1 < maxEnd) {
+    if (!inEntropy) {
+      if (data[p] !== 0xff) return -1;
+      while (p < maxEnd && data[p] === 0xff) p++;
+      if (p >= maxEnd) return -1;
+      const marker = data[p];
+      p++;
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (marker === 0xd9) return p;
+      if (p + 1 >= maxEnd) return -1;
+      const segLen = (data[p] << 8) | data[p + 1];
+      if (segLen < 2 || p + segLen > maxEnd) return -1;
+      p += segLen;
+      if (marker === 0xda) {
+        inEntropy = true;
+      }
+    } else {
+      if (data[p] === 0xff) {
+        const next = data[p + 1];
+        if (next === 0x00 || (next >= 0xd0 && next <= 0xd7) || next === 0xff) {
+          p += 2;
+          continue;
+        }
+        if (next === 0xd9) return p + 2;
+        inEntropy = false;
+        continue;
+      }
+      p++;
+    }
+  }
+  return -1;
+}
+
 export function extractEmbeddedJpegPreview(data: Uint8Array, skipMainAtZero = true): Uint8Array | null {
   let best: Uint8Array | null = null;
   const startOffset = skipMainAtZero ? 2 : 0;
@@ -169,17 +205,22 @@ export function extractEmbeddedJpegPreview(data: Uint8Array, skipMainAtZero = tr
     if (data[i] === 0xff && data[i + 1] === 0xd8 && data[i + 2] === 0xff) {
       const m2 = data[i + 3];
       if (![0xe0, 0xe1, 0xdb, 0xc0, 0xc4].includes(m2)) continue;
-      // Find matching EOI (0xFF 0xD9) within reasonable preview size (up to 16 MiB)
-      const maxEnd = Math.min(data.length - 1, i + 16 * 1024 * 1024);
-      for (let j = i + 16; j < maxEnd; j++) {
-        if (data[j] === 0xff && data[j + 1] === 0xd9) {
-          const slice = data.subarray(i, j + 2);
-          if (slice.length >= 256 && (!best || slice.length > best.length)) {
-            best = slice.slice();
+      const maxEnd = Math.min(data.length, i + 16 * 1024 * 1024);
+      let endPos = findJpegEndMarkerAware(data, i, maxEnd);
+      if (endPos < 0) {
+        for (let j = i + 16; j + 1 < maxEnd; j++) {
+          if (data[j] === 0xff && data[j + 1] === 0xd9) {
+            endPos = j + 2;
+            break;
           }
-          i = j + 1;
-          break;
         }
+      }
+      if (endPos > i + 16) {
+        const slice = data.subarray(i, endPos);
+        if (slice.length >= 256 && (!best || slice.length > best.length)) {
+          best = slice.slice();
+        }
+        i = endPos - 1;
       }
     }
   }

@@ -319,7 +319,12 @@ export function probeFilesystemAtOffset(disk: Uint8Array, offset: number): BootS
   return null;
 }
 
-export function analyzeDiskImage(diskName: string, disk: Uint8Array): DiskAnalysisResult {
+export function analyzeDiskImage(
+  diskName: string,
+  disk: Uint8Array,
+  options?: { lostScanMode?: 'adaptive' | 'full' },
+): DiskAnalysisResult {
+  const lostScanMode = options?.lostScanMode ?? 'adaptive';
   const sectorSize = 512;
   const totalSectors = Math.floor(disk.length / sectorSize);
   const warnings: string[] = [];
@@ -381,28 +386,33 @@ export function analyzeDiskImage(diskName: string, disk: Uint8Array): DiskAnalys
   }
 
   const gptPartitions: PartitionEntry[] = [];
-  if (disk.length >= 1024 && ascii(disk, 512, 8) === 'EFI PART') {
+  const parseGptAtOffset = (hdrOff: number, sourceLabel: 'primary' | 'backup'): boolean => {
+    if (hdrOff < 0 || hdrOff + 512 > disk.length) return false;
+    if (ascii(disk, hdrOff, 8) !== 'EFI PART') return false;
     isGpt = true;
-    const revRaw = u32le(disk, 512 + 8);
+    const revRaw = u32le(disk, hdrOff + 8);
     const revision = `${revRaw >>> 16}.${revRaw & 0xffff}`;
-    const headerSize = u32le(disk, 512 + 12);
-    const headerCrcStored = u32le(disk, 512 + 16);
-    const headerCopy = disk.slice(512, 512 + Math.min(headerSize, 512));
+    const headerSize = u32le(disk, hdrOff + 12);
+    const headerCrcStored = u32le(disk, hdrOff + 16);
+    const headerCopy = disk.slice(hdrOff, hdrOff + Math.min(headerSize || 92, 512));
     headerCopy[16] = 0;
     headerCopy[17] = 0;
     headerCopy[18] = 0;
     headerCopy[19] = 0;
     const headerCrcComputed = computeCrc32(headerCopy);
+    const headerCrcValid = headerCrcStored === headerCrcComputed;
 
-    const currentLba = u64le(disk, 512 + 24);
-    const backupLba = u64le(disk, 512 + 32);
-    const firstUsableLba = u64le(disk, 512 + 40);
-    const lastUsableLba = u64le(disk, 512 + 48);
-    const diskGuid = formatGuid(disk, 512 + 56);
-    const partitionEntriesLba = u64le(disk, 512 + 72);
-    const numPartitionEntries = u32le(disk, 512 + 80);
-    const sizeOfPartitionEntry = u32le(disk, 512 + 84);
-    const entriesCrcStored = u32le(disk, 512 + 88);
+    const currentLba = u64le(disk, hdrOff + 24);
+    const backupLba = u64le(disk, hdrOff + 32);
+    const firstUsableLba = u64le(disk, hdrOff + 40);
+    const lastUsableLba = u64le(disk, hdrOff + 48);
+    const diskGuid = formatGuid(disk, hdrOff + 56);
+    const partitionEntriesLba = u64le(disk, hdrOff + 72);
+    const numPartitionEntries = u32le(disk, hdrOff + 80);
+    const sizeOfPartitionEntry = u32le(disk, hdrOff + 84);
+    const entriesCrcStored = u32le(disk, hdrOff + 88);
+
+    if (sizeOfPartitionEntry < 128 || numPartitionEntries === 0) return false;
 
     const tableOffset = partitionEntriesLba * sectorSize;
     const tableByteLen = numPartitionEntries * sizeOfPartitionEntry;
@@ -410,6 +420,11 @@ export function analyzeDiskImage(diskName: string, disk: Uint8Array): DiskAnalys
       tableOffset + tableByteLen <= disk.length
         ? computeCrc32(disk, tableOffset, tableByteLen)
         : 0;
+    const entriesCrcValid = entriesCrcStored === entriesCrcComputed;
+
+    if (sourceLabel === 'primary' && !headerCrcValid) {
+      return false;
+    }
 
     gptHeader = {
       signatureValid: true,
@@ -417,7 +432,7 @@ export function analyzeDiskImage(diskName: string, disk: Uint8Array): DiskAnalys
       headerSize,
       headerCrcStored,
       headerCrcComputed,
-      headerCrcValid: headerCrcStored === headerCrcComputed,
+      headerCrcValid,
       currentLba,
       backupLba,
       firstUsableLba,
@@ -428,11 +443,13 @@ export function analyzeDiskImage(diskName: string, disk: Uint8Array): DiskAnalys
       sizeOfPartitionEntry,
       entriesCrcStored,
       entriesCrcComputed,
-      entriesCrcValid: entriesCrcStored === entriesCrcComputed,
+      entriesCrcValid,
     };
 
-    if (!gptHeader.headerCrcValid) {
-      warnings.push('GPT Header CRC32 mismatch — header may be corrupted.');
+    if (sourceLabel === 'backup') {
+      warnings.push('Primary GPT Header missing/corrupted — recovered partition table from Backup GPT at end of disk.');
+    } else if (!entriesCrcValid) {
+      warnings.push('GPT Partition Entries CRC32 mismatch — partition table may be corrupted.');
     }
 
     const maxScan = Math.min(numPartitionEntries, 128);
@@ -466,6 +483,57 @@ export function analyzeDiskImage(diskName: string, disk: Uint8Array): DiskAnalys
         detectedFs,
         selectedForRestore: true,
       });
+    }
+    return gptPartitions.length > 0 || headerCrcValid;
+  };
+
+  if (disk.length >= 1024 && !parseGptAtOffset(512, 'primary')) {
+    // Fallback to Backup GPT Header at the final sector of the disk
+    const backupHdrOff = (totalSectors - 1) * sectorSize;
+    if (backupHdrOff > 512) {
+      parseGptAtOffset(backupHdrOff, 'backup');
+    }
+    if (isGpt && !gptHeader && ascii(disk, 512, 8) === 'EFI PART') {
+      // Primary GPT had corrupt CRC and no valid backup GPT was present; keep primary parse with warning
+      const revRaw = u32le(disk, 512 + 8);
+      const revision = `${revRaw >>> 16}.${revRaw & 0xffff}`;
+      const headerSize = u32le(disk, 512 + 12);
+      const headerCrcStored = u32le(disk, 512 + 16);
+      const headerCopy = disk.slice(512, 512 + Math.min(headerSize || 92, 512));
+      headerCopy[16] = 0;
+      headerCopy[17] = 0;
+      headerCopy[18] = 0;
+      headerCopy[19] = 0;
+      const headerCrcComputed = computeCrc32(headerCopy);
+      const tableOffset = u64le(disk, 512 + 72) * sectorSize;
+      const numPartitionEntries = u32le(disk, 512 + 80);
+      const sizeOfPartitionEntry = u32le(disk, 512 + 84);
+      const entriesCrcStored = u32le(disk, 512 + 88);
+      const tableByteLen = numPartitionEntries * sizeOfPartitionEntry;
+      const entriesCrcComputed =
+        tableOffset + tableByteLen <= disk.length
+          ? computeCrc32(disk, tableOffset, tableByteLen)
+          : 0;
+      gptHeader = {
+        signatureValid: true,
+        revision,
+        headerSize,
+        headerCrcStored,
+        headerCrcComputed,
+        headerCrcValid: headerCrcStored === headerCrcComputed,
+        currentLba: u64le(disk, 512 + 24),
+        backupLba: u64le(disk, 512 + 32),
+        firstUsableLba: u64le(disk, 512 + 40),
+        lastUsableLba: u64le(disk, 512 + 48),
+        diskGuid: formatGuid(disk, 512 + 56),
+        partitionEntriesLba: u64le(disk, 512 + 72),
+        numPartitionEntries,
+        sizeOfPartitionEntry,
+        entriesCrcStored,
+        entriesCrcComputed,
+        entriesCrcValid: entriesCrcStored === entriesCrcComputed,
+      };
+      warnings.push('GPT Header CRC32 mismatch — header may be corrupted.');
     }
   }
 
@@ -507,9 +575,44 @@ export function analyzeDiskImage(diskName: string, disk: Uint8Array): DiskAnalys
     }
   }
 
-  // TestDisk "Analyse" deep sector scan for deleted / unmapped filesystems
+  // Track known backup boot sectors (NTFS backup VBR at volume end, FAT32 backup VBR at sector 6)
+  // so healthy mirror boot sectors inside mapped partitions are not falsely reported as Deleted / Lost.
+  const knownBackupLbas = new Set<number>();
+  for (const bp of basePartitions) {
+    const fs = bp.detectedFs?.filesystem;
+    if (fs === 'NTFS') {
+      if (bp.endLba > bp.startLba) knownBackupLbas.add(bp.endLba);
+      if (bp.detectedFs?.totalSectors) {
+        knownBackupLbas.add(bp.startLba + bp.detectedFs.totalSectors - 1);
+      }
+    } else if (fs === 'FAT32') {
+      knownBackupLbas.add(bp.startLba + 6);
+    }
+  }
+
+  // TestDisk "Analyse" sector scan for deleted / unmapped filesystems
   const discoveredLost: PartitionEntry[] = [];
-  for (let lba = 1; lba < totalSectors; lba++) {
+  const fullSweep = lostScanMode === 'full' || disk.length <= 16 * 1024 * 1024;
+  const candidateLbas: number[] = [];
+  if (fullSweep) {
+    for (let lba = 1; lba < totalSectors; lba++) candidateLbas.push(lba);
+  } else {
+    const seenLba = new Set<number>();
+    const mibSectors = (1024 * 1024) / sectorSize;
+    for (let lba = 1; lba < totalSectors; lba += mibSectors) {
+      seenLba.add(lba);
+      candidateLbas.push(lba);
+    }
+    for (const fixedLba of [63, 128, 2048]) {
+      if (fixedLba < totalSectors && !seenLba.has(fixedLba)) {
+        seenLba.add(fixedLba);
+        candidateLbas.push(fixedLba);
+      }
+    }
+  }
+
+  for (const lba of candidateLbas) {
+    if (knownBackupLbas.has(lba)) continue;
     const offset = lba * sectorSize;
     const probe = probeFilesystemAtOffset(disk, offset);
     if (!probe) continue;

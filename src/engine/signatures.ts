@@ -1024,19 +1024,55 @@ function validateAndMeasureZip(
     else if (sliceStr.includes('META-INF/')) subExtension = 'jar';
   };
 
-  // Scan forward for EOCD (PK\x05\x06) and also inspect entries along the way
+  // Scan forward for EOCD (PK\x05\x06) pointing to outer Central Directory (PK\x01\x02) so nested ZIPs don't truncate early
   const searchLimit = Math.min(maxEnd, start + 32 * MB);
   const eocdSig = [0x50, 0x4b, 0x05, 0x06];
-  const eocdPos = indexOfBytes(buf, eocdSig, start + 30, searchLimit);
   detectFromSliceStr(readAscii(buf, start, Math.min(searchLimit - start, 16384)));
-  if (eocdPos !== -1 && eocdPos + 22 <= maxEnd) {
+  let searchFrom = start + 30;
+  let lastValidTotal = -1;
+  let lastEocdPos = -1;
+
+  while (searchFrom < searchLimit) {
+    const eocdPos = indexOfBytes(buf, eocdSig, searchFrom, searchLimit);
+    if (eocdPos === -1 || eocdPos + 22 > maxEnd) break;
+    const cdSize = readUint32LE(buf, eocdPos + 12);
+    const cdOffset = readUint32LE(buf, eocdPos + 16);
     const commentLen = readUint16LE(buf, eocdPos + 20);
     const totalSize = Math.min(maxEnd - start, eocdPos + 22 + commentLen - start);
+    const cdAbs = start + cdOffset;
+    const matchesOuterCd =
+      (cdOffset > 0 &&
+        cdAbs + 4 <= eocdPos &&
+        buf[cdAbs] === 0x50 &&
+        buf[cdAbs + 1] === 0x4b &&
+        buf[cdAbs + 2] === 0x01 &&
+        buf[cdAbs + 3] === 0x02) ||
+      (cdOffset === 0 && cdSize === 0);
+
+    lastValidTotal = totalSize;
+    lastEocdPos = eocdPos;
+    if (matchesOuterCd) {
+      if (subExtension === 'zip') {
+        detectFromSliceStr(readAscii(buf, Math.max(start, eocdPos - 8192), Math.min(totalSize, 8192)));
+      }
+      return {
+        size: totalSize,
+        truncated: false,
+        meta: {
+          subExtension,
+          details: `${subExtension.toUpperCase()} · first entry "${firstFilename}"`,
+        },
+      };
+    }
+    searchFrom = eocdPos + 4;
+  }
+
+  if (lastValidTotal > 0 && lastEocdPos !== -1) {
     if (subExtension === 'zip') {
-      detectFromSliceStr(readAscii(buf, Math.max(start, eocdPos - 8192), Math.min(totalSize, 8192)));
+      detectFromSliceStr(readAscii(buf, Math.max(start, lastEocdPos - 8192), Math.min(lastValidTotal, 8192)));
     }
     return {
-      size: totalSize,
+      size: lastValidTotal,
       truncated: false,
       meta: {
         subExtension,

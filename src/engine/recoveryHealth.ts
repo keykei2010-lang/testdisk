@@ -100,9 +100,10 @@ function zeroByteRatio(data: Uint8Array): number {
   return sampled > 0 ? zeros / sampled : 0;
 }
 
-export function computeContentFingerprint(size: number, sample: Uint8Array): string {
+export function computeContentFingerprint(size: number, sample: Uint8Array): string | undefined {
   const len = Math.min(sample.length, 65536);
-  const crc = len > 0 ? computeCrc32(sample, 0, len) : 0;
+  if (len <= 0) return undefined;
+  const crc = computeCrc32(sample, 0, len);
   return `${size}:${crc.toString(16).padStart(8, '0')}`;
 }
 

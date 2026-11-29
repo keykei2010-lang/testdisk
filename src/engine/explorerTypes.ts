@@ -13,6 +13,10 @@ export interface FileSourceRef {
   offset: number;
   size: number;
   runs?: ExtentRun[];
+  compressedRuns?: { lcn: number; clusterCount: number }[];
+  compressionUnitClusters?: number;
+  volStart?: number;
+  clusterBytes?: number;
   tskInode?: string;
   tskOffset?: number;
   sectorSize?: number;
@@ -21,6 +25,7 @@ export interface FileSourceRef {
 
 export type ScanMode = 'quick' | 'full';
 export type ScanCoverage = 'unallocated' | 'whole';
+export type LostPartitionScanMode = 'adaptive' | 'full';
 export type GridThumbSize = 'sm' | 'md' | 'lg';
 export type DeletedFilter = 'all' | 'deleted' | 'existing';
 

@@ -1,4 +1,4 @@
-import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowDown,
@@ -58,6 +58,7 @@ import {
   GridThumbSize,
   GroupByKey,
   itemMatchesNode,
+  LostPartitionScanMode,
   RecoveryLikelihoodTier,
   SavedScanSession,
   ScanMode,
@@ -83,6 +84,7 @@ import { extractNtfsAllocatedChecker, scanNtfsMftRecordsInBuffer } from './engin
 import { scanFatAndExfatDeletedInBuffer } from './engine/fatExfat';
 import { buildDfxmlReport } from './engine/dfxml';
 import { useMediaUrl } from './utils/useMediaUrl';
+import { clearPreviewCache, fetchPreviewBytes, peekPreviewCache } from './utils/previewCache';
 import {
   getDesktopBridge,
   NativeScannedEntry,
@@ -174,15 +176,69 @@ interface ThumbnailProps {
 }
 
 const FileThumbnail: React.FC<ThumbnailProps> = ({ item, size = 'sm' }) => {
+  const desktop = getDesktopBridge();
   const isPicture = item.family === 'Pictures';
-  const cacheKey = `${item.id}:${item.repaired ? '1' : '0'}:${item.data.byteLength}`;
+  const [hydratedThumb, setHydratedThumb] = useState<{ id: string; bytes: Uint8Array } | null>(null);
+
+  useEffect(() => {
+    if (
+      !desktop ||
+      !isPicture ||
+      item.data.byteLength > 0 ||
+      !item.sourceRef?.devicePath ||
+      item.sourceRef.kind === 'native-file' ||
+      item.size > 16 * 1024 * 1024
+    ) {
+      return;
+    }
+    const ref = item.sourceRef;
+    const wantLen = Math.max(4096, Math.min(item.size || 262144, 1024 * 1024));
+    const query = {
+      devicePath: ref.devicePath!,
+      offset: ref.offset,
+      maxBytes: wantLen,
+      kind: ref.kind,
+      runs: ref.runs,
+      tskInode: ref.tskInode,
+      tskOffset: ref.tskOffset,
+      sectorSize: ref.sectorSize,
+      ntfsCompressed: item.ntfsCompressed,
+      compressedRuns: ref.compressedRuns,
+      volStart: ref.volStart,
+      clusterBytes: ref.clusterBytes,
+    };
+    const cached = peekPreviewCache(query);
+    if (cached && cached.byteLength > 0) {
+      queueMicrotask(() => setHydratedThumb({ id: item.id, bytes: cached }));
+      return;
+    }
+    let active = true;
+    fetchPreviewBytes({ priority: 'thumbnail', ...query }, desktop)
+      .then((bytes) => {
+        if (active && bytes.byteLength > 0) {
+          setHydratedThumb({ id: item.id, bytes });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [desktop, isPicture, item]);
+
+  const effectiveThumbData =
+    item.data.byteLength > 0
+      ? item.data
+      : hydratedThumb?.id === item.id
+        ? hydratedThumb.bytes
+        : item.data;
+  const cacheKey = `${item.id}:${item.repaired ? '1' : '0'}:${effectiveThumbData.byteLength}`;
   const imgUrl = useMediaUrl({
     enabled: isPicture,
     cacheKey,
     browserFile: item.sourceRef?.browserFile,
     nativeKind: item.sourceRef?.kind,
     devicePath: item.sourceRef?.devicePath,
-    data: item.data,
+    data: effectiveThumbData,
     mimeType: item.mimeType,
   });
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
@@ -341,6 +397,7 @@ export const App: React.FC = () => {
   const [sizeFilter, setSizeFilter] = useState<'all' | 'small' | 'medium' | 'large'>('all');
   const [hideDuplicates, setHideDuplicates] = useState<boolean>(false);
   const [unallocatedOnly, setUnallocatedOnly] = useState<boolean>(false);
+  const [lostScanMode, setLostScanMode] = useState<LostPartitionScanMode>('adaptive');
   const [gridThumbSize, setGridThumbSize] = useState<GridThumbSize>('md');
   const [capabilities, setCapabilities] = useState<EngineCapabilities | null>(null);
   const [scannedDevicePath, setScannedDevicePath] = useState<string | null>(null);
@@ -358,6 +415,12 @@ export const App: React.FC = () => {
   const [useNativeScan, setUseNativeScan] = useState<boolean>(false);
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [locationScanState, setLocationScanState] = useState<{
+    scanId: string;
+    label: string;
+    foundCount: number;
+    currentPath?: string;
+  } | null>(null);
   const [scanWarnings, setScanWarnings] = useState<string[]>([]);
   const [scanIncomplete, setScanIncomplete] = useState<boolean>(false);
   const [skippedBadSectors, setSkippedBadSectors] = useState<number>(0);
@@ -367,6 +430,7 @@ export const App: React.FC = () => {
   const [sessionReadOnly, setSessionReadOnly] = useState<boolean>(false);
   const isPausedRef = useRef<boolean>(false);
   const activeNativeScanIdRef = useRef<string | null>(null);
+  const activeLocationScanIdRef = useRef<string | null>(null);
   const nativeDriveTargetRef = useRef<{
     devicePath: string;
     totalBytes: number;
@@ -461,7 +525,7 @@ export const App: React.FC = () => {
   }, []);
 
   const analysis = useMemo(() => {
-    const base = analyzeDiskImage(diskName, diskBytes);
+    const base = analyzeDiskImage(diskName, diskBytes, { lostScanMode });
     const effectiveDiskSize =
       (useNativeScan || (sessionReadOnly && nativeDiskTotalBytes > 0)) &&
       nativeDiskTotalBytes > base.diskSizeBytes
@@ -488,7 +552,7 @@ export const App: React.FC = () => {
       totalSectors: effectiveTotalSectors,
       partitions: merged,
     };
-  }, [diskName, diskBytes, extraLostPartitions, useNativeScan, sessionReadOnly, nativeDiskTotalBytes]);
+  }, [diskName, diskBytes, lostScanMode, extraLostPartitions, useNativeScan, sessionReadOnly, nativeDiskTotalBytes]);
 
   const canRestoreMbr =
     analysis.arch !== 'EFI GPT' &&
@@ -639,6 +703,8 @@ export const App: React.FC = () => {
           mftResident: isResident,
           mftOverwritten: m.overwritten,
           mftBitmapIntact: m.bitmapChecked && !m.overwritten,
+          ntfsCompressed: m.ntfsCompressed,
+          ntfsEncrypted: m.ntfsEncrypted,
         });
         const bitmapNote = m.bitmapChecked
           ? m.overwritten
@@ -679,6 +745,8 @@ export const App: React.FC = () => {
             runs: m.extents.length > 0 ? m.extents : undefined,
           },
           modifiedAt: res?.metadata.takenAtMs ?? m.modifiedAtMs,
+          ntfsCompressed: m.ntfsCompressed,
+          ntfsEncrypted: m.ntfsEncrypted,
           recoveryChance: assessment.chance,
           recoveryTier: assessment.tier,
           recoveryReason: assessment.reason,
@@ -957,6 +1025,7 @@ export const App: React.FC = () => {
 
   const startFreshScanState = (bytes: Uint8Array, scopePartitionId?: string | null) => {
     if (bytes.length === 0) return;
+    clearPreviewCache();
     if (activeNativeScanIdRef.current) {
       const staleId = activeNativeScanIdRef.current;
       activeNativeScanIdRef.current = null;
@@ -1148,6 +1217,10 @@ export const App: React.FC = () => {
           offset: entry.offset,
           size: entry.size,
           runs: entry.runs,
+          compressedRuns: entry.compressedRuns,
+          compressionUnitClusters: entry.compressionUnitClusters,
+          volStart: entry.volStart,
+          clusterBytes: entry.clusterBytes,
           tskInode: entry.tskInode,
           tskOffset: entry.tskOffset,
           sectorSize: entry.sectorSize,
@@ -1162,7 +1235,7 @@ export const App: React.FC = () => {
         recoveryTier: assessment.tier,
         recoveryReason: assessment.reason,
         contentFingerprint:
-          sample.length > 0 ? computeContentFingerprint(entry.size, sample) : `${entry.size}:0:0`,
+          sample.length > 0 ? computeContentFingerprint(entry.size, sample) : undefined,
         discoveryCrc32: entry.discoveryCrc32,
       };
     },
@@ -1175,6 +1248,7 @@ export const App: React.FC = () => {
     label: string,
     overrideScanMode?: ScanMode,
     overrideStartPhase?: 'quick' | 'deep',
+    overrideLostScanMode?: LostPartitionScanMode,
   ) => {
     const bridge = getDesktopBridge();
     if (!bridge) return;
@@ -1187,10 +1261,14 @@ export const App: React.FC = () => {
 
     const effectiveMode = overrideScanMode ?? scanMode;
     const effectiveStartPhase = overrideStartPhase ?? 'quick';
+    const effectiveLostMode = overrideLostScanMode ?? lostScanMode;
+    if (effectiveStartPhase !== 'deep') {
+      clearPreviewCache();
+    }
 
     const headLimit = Math.min(totalBytes || 1024 * 1024, 1024 * 1024);
     const headBytes = await bridge.readDiskBytes(devicePath, 0, headLimit);
-    const localAnalysis = analyzeDiskImage(label, headBytes);
+    const localAnalysis = analyzeDiskImage(label, headBytes, { lostScanMode: effectiveLostMode });
     const resolveLocalPart = (offset: number) => {
       const lba = Math.floor(offset / localAnalysis.sectorSize);
       const hit = localAnalysis.partitions.find((p) => lba >= p.startLba && lba <= p.endLba);
@@ -1278,6 +1356,43 @@ export const App: React.FC = () => {
     const ingestedIds = new Set<string>();
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
+    const pendingCrcUpdates = new Map<
+      string,
+      { discoveryCrc32?: number; headerSample?: Uint8Array }
+    >();
+    let crcFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushPendingCrc = () => {
+      crcFlushTimer = null;
+      if (pendingCrcUpdates.size === 0) return;
+      const updatesCopy = new Map(pendingCrcUpdates);
+      pendingCrcUpdates.clear();
+      startTransition(() => {
+        setCarvedItems((prev) => {
+          let changed = false;
+          const next = prev.map((item) => {
+            const u = updatesCopy.get(item.id);
+            if (!u) return item;
+            changed = true;
+            const nextData =
+              item.data.byteLength === 0 && u.headerSample && u.headerSample.byteLength > 0
+                ? u.headerSample
+                : item.data;
+            const nextFp =
+              item.contentFingerprint ??
+              (nextData.byteLength > 0 ? computeContentFingerprint(item.size, nextData) : undefined);
+            return {
+              ...item,
+              discoveryCrc32: u.discoveryCrc32 ?? item.discoveryCrc32,
+              data: nextData,
+              contentFingerprint: nextFp,
+            };
+          });
+          return changed ? next : prev;
+        });
+      });
+    };
+
     const flushPendingNative = () => {
       flushTimer = null;
       if (activeNativeScanIdRef.current !== scanId || pendingNativeQueue.length === 0) return;
@@ -1305,6 +1420,20 @@ export const App: React.FC = () => {
       }
     });
 
+    const unsubCrcBatch =
+      bridge.onDriveScanCrcBatch?.((crcEv) => {
+        if (crcEv.scanId !== scanId || !crcEv.updates || crcEv.updates.length === 0) return;
+        for (const u of crcEv.updates) {
+          pendingCrcUpdates.set(u.id, {
+            discoveryCrc32: u.discoveryCrc32,
+            headerSample: u.headerSample,
+          });
+        }
+        if (crcFlushTimer === null) {
+          crcFlushTimer = setTimeout(flushPendingCrc, 220);
+        }
+      }) ?? (() => {});
+
     const hasLostOnTarget = localAnalysis.partitions.some(
       (p) => p.status === 'Deleted / Lost',
     );
@@ -1313,7 +1442,7 @@ export const App: React.FC = () => {
     }
 
     void bridge
-      .scanLostPartitions({ devicePath, totalBytes })
+      .scanLostPartitions({ devicePath, totalBytes, lostScanMode: effectiveLostMode })
       .then((lostRes) => {
         if (nativeDriveTargetRef.current?.devicePath !== devicePath) return;
         if (lostRes.partitions && lostRes.partitions.length > 0) {
@@ -1384,8 +1513,14 @@ export const App: React.FC = () => {
         clearTimeout(flushTimer);
         flushTimer = null;
       }
+      if (crcFlushTimer !== null) {
+        clearTimeout(crcFlushTimer);
+        crcFlushTimer = null;
+      }
+      flushPendingCrc();
       unsubProgress();
       unsubBatch();
+      unsubCrcBatch();
       if (activeNativeScanIdRef.current === scanId) {
         activeNativeScanIdRef.current = null;
       }
@@ -1459,6 +1594,168 @@ export const App: React.FC = () => {
     }
   };
 
+  const runNativeLocationScan = async (params: {
+    label: string;
+    sourceKind: 'folder' | 'recycle-bin';
+    targetNode: SelectedTreeNode;
+    invoke: (scanId: string) => Promise<import('./engine/desktopBridge').LocationScanResponse>;
+  }) => {
+    const bridge = getDesktopBridge();
+    if (!bridge) return null;
+
+    if (activeLocationScanIdRef.current) {
+      await bridge.cancelLocationScan?.(activeLocationScanIdRef.current).catch(() => {});
+    }
+
+    const scanId = `loc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    activeLocationScanIdRef.current = scanId;
+    setLocationScanState({ scanId, label: params.label, foundCount: 0 });
+    setActiveScreen('explorer');
+    navigateToNode(params.targetNode);
+
+    const pendingLocQueue: NativeScannedEntry[] = [];
+    const seenLocIds = new Set<string>();
+    let locFlushTimer: ReturnType<typeof setTimeout> | null = null;
+    const pendingLocCrc = new Map<string, { discoveryCrc32?: number; headerSample?: Uint8Array }>();
+    let locCrcTimer: ReturnType<typeof setTimeout> | null = null;
+
+    // Clear previous slice for this location kind before streaming new results
+    setLocationItems((prev) => prev.filter((i) => i.sourceKind !== params.sourceKind));
+
+    const flushLocEntries = () => {
+      locFlushTimer = null;
+      if (activeLocationScanIdRef.current !== scanId || pendingLocQueue.length === 0) return;
+      const chunk = pendingLocQueue.splice(0, pendingLocQueue.length);
+      const mappedChunk: ExplorerFileItem[] = [];
+      for (const e of chunk) {
+        if (seenLocIds.has(e.id)) continue;
+        seenLocIds.add(e.id);
+        mappedChunk.push(mapNativeEntryToExplorerItem(e));
+      }
+      if (mappedChunk.length === 0) return;
+      startTransition(() => {
+        setLocationItems((prev) => mappedChunk.concat(prev));
+        setFocusedFileId((cur) => cur ?? mappedChunk[0]?.id ?? null);
+      });
+    };
+
+    const flushLocCrc = () => {
+      locCrcTimer = null;
+      if (pendingLocCrc.size === 0) return;
+      const updatesCopy = new Map(pendingLocCrc);
+      pendingLocCrc.clear();
+      startTransition(() => {
+        setLocationItems((prev) => {
+          let changed = false;
+          const next = prev.map((item) => {
+            const u = updatesCopy.get(item.id);
+            if (!u) return item;
+            changed = true;
+            const nextData =
+              item.data.byteLength === 0 && u.headerSample && u.headerSample.byteLength > 0
+                ? u.headerSample
+                : item.data;
+            const nextFp =
+              item.contentFingerprint ??
+              (nextData.byteLength > 0 ? computeContentFingerprint(item.size, nextData) : undefined);
+            return {
+              ...item,
+              discoveryCrc32: u.discoveryCrc32 ?? item.discoveryCrc32,
+              data: nextData,
+              contentFingerprint: nextFp,
+            };
+          });
+          return changed ? next : prev;
+        });
+      });
+    };
+
+    const unsubLocProgress =
+      bridge.onLocationScanProgress?.((ev) => {
+        if (ev.scanId !== scanId || activeLocationScanIdRef.current !== scanId) return;
+        setLocationScanState((cur) =>
+          cur && cur.scanId === scanId
+            ? {
+                ...cur,
+                foundCount: ev.foundCount ?? cur.foundCount,
+                currentPath: ev.currentPath ?? cur.currentPath,
+              }
+            : cur,
+        );
+      }) ?? (() => {});
+
+    const unsubLocBatch =
+      bridge.onLocationScanBatch?.((batchEv) => {
+        if (
+          batchEv.scanId !== scanId ||
+          activeLocationScanIdRef.current !== scanId ||
+          !batchEv.entries.length
+        ) {
+          return;
+        }
+        for (const e of batchEv.entries) {
+          pendingLocQueue.push(e);
+        }
+        if (locFlushTimer === null) {
+          locFlushTimer = setTimeout(flushLocEntries, 160);
+        }
+      }) ?? (() => {});
+
+    const unsubLocCrc =
+      bridge.onDriveScanCrcBatch?.((crcEv) => {
+        if (crcEv.scanId !== scanId || !crcEv.updates.length) return;
+        for (const u of crcEv.updates) {
+          pendingLocCrc.set(u.id, {
+            discoveryCrc32: u.discoveryCrc32,
+            headerSample: u.headerSample,
+          });
+        }
+        if (locCrcTimer === null) {
+          locCrcTimer = setTimeout(flushLocCrc, 220);
+        }
+      }) ?? (() => {});
+
+    try {
+      const res = await params.invoke(scanId);
+      if (locFlushTimer !== null) {
+        clearTimeout(locFlushTimer);
+        locFlushTimer = null;
+      }
+      flushLocEntries();
+      const unstreamed: ExplorerFileItem[] = [];
+      for (const e of res.entries) {
+        if (!seenLocIds.has(e.id)) {
+          seenLocIds.add(e.id);
+          unstreamed.push(mapNativeEntryToExplorerItem(e));
+        }
+      }
+      if (unstreamed.length > 0) {
+        startTransition(() => {
+          setLocationItems((prev) => unstreamed.concat(prev));
+          setFocusedFileId((cur) => cur ?? unstreamed[0]?.id ?? null);
+        });
+      }
+      return res;
+    } finally {
+      if (locFlushTimer !== null) {
+        clearTimeout(locFlushTimer);
+        locFlushTimer = null;
+      }
+      if (locCrcTimer !== null) {
+        clearTimeout(locCrcTimer);
+        locCrcTimer = null;
+      }
+      flushLocCrc();
+      unsubLocProgress();
+      unsubLocBatch();
+      unsubLocCrc();
+      if (activeLocationScanIdRef.current === scanId) {
+        activeLocationScanIdRef.current = null;
+        setLocationScanState((cur) => (cur?.scanId === scanId ? null : cur));
+      }
+    }
+  };
+
   const handleScanFolder = async () => {
     const bridge = getDesktopBridge();
     setLoadError(null);
@@ -1472,32 +1769,34 @@ export const App: React.FC = () => {
     try {
       const folderPath = await bridge.pickFolder();
       if (!folderPath) return;
-      const res = await bridge.scanFolder(folderPath, scanMode);
+      if (!diskName) setDiskName(folderPath);
+      const res = await runNativeLocationScan({
+        label: folderPath,
+        sourceKind: 'folder',
+        targetNode: { kind: 'folder-scan' },
+        invoke: (scanId) => bridge.scanFolder(folderPath, scanMode, scanId),
+      });
+      if (!res) return;
       if (res.warnings && res.warnings.length > 0) {
         setScanWarnings(Array.from(new Set(res.warnings)));
       }
-      const mapped = res.entries.map((e) => mapNativeEntryToExplorerItem(e));
-      if (!diskName) setDiskName(folderPath);
-      setLocationItems((prev) => [
-        ...mapped,
-        ...prev.filter((i) => i.sourceKind !== 'folder'),
-      ]);
-      setFocusedFileId(mapped[0]?.id ?? null);
-      setActiveScreen('explorer');
-      navigateToNode({ kind: 'folder-scan' });
-      if (res.deletedLookupStatus === 'needs-admin') {
+      if (res.cancelled) {
+        setMbrActionNotice(
+          `Folder scan cancelled (${res.entries.length} discovered item(s) kept).`,
+        );
+      } else if (res.deletedLookupStatus === 'needs-admin') {
         const driveLabel =
           typeof res.backingDrive === 'string'
             ? res.backingDrive
             : res.backingDrive?.devicePath || 'the backing drive';
         setMbrActionNotice(
-          `Indexed ${mapped.length} live/Shadow Copy files in "${folderPath}". Run as Administrator to also inspect deleted $MFT / $UsnJrnl records on ${driveLabel}.`,
+          `Indexed ${res.entries.length} live/Shadow Copy files in "${folderPath}". Run as Administrator to also inspect deleted $MFT / $UsnJrnl records on ${driveLabel}.`,
         );
       } else if (res.deletedLookupStatus === 'io-error') {
         setMbrActionNotice(
-          `Indexed ${mapped.length} live/Shadow Copy files in "${folderPath}", but raw NTFS metadata lookup failed with an I/O or volume lock error.`,
+          `Indexed ${res.entries.length} live/Shadow Copy files in "${folderPath}", but raw NTFS metadata lookup failed with an I/O or volume lock error.`,
         );
-      } else if (mapped.length === 0) {
+      } else if (res.entries.length === 0) {
         const driveLabel =
           typeof res.backingDrive === 'string'
             ? res.backingDrive
@@ -1522,32 +1821,35 @@ export const App: React.FC = () => {
       return;
     }
     try {
-      const res = await bridge.scanDesktop(scanMode);
+      if (!diskName) setDiskName('Desktop');
+      const res = await runNativeLocationScan({
+        label: 'Desktop',
+        sourceKind: 'folder',
+        targetNode: { kind: 'folder-scan' },
+        invoke: (scanId) => bridge.scanDesktop(scanMode, scanId),
+      });
+      if (!res) return;
+      if (res.path && !diskName) setDiskName(res.path);
       if (res.warnings && res.warnings.length > 0) {
         setScanWarnings(Array.from(new Set(res.warnings)));
       }
-      const mapped = res.entries.map((e) => mapNativeEntryToExplorerItem(e));
-      if (!diskName) setDiskName(res.path || 'Desktop');
-      setLocationItems((prev) => [
-        ...mapped,
-        ...prev.filter((i) => i.sourceKind !== 'folder'),
-      ]);
-      setFocusedFileId(mapped[0]?.id ?? null);
-      setActiveScreen('explorer');
-      navigateToNode({ kind: 'folder-scan' });
-      if (res.deletedLookupStatus === 'needs-admin') {
+      if (res.cancelled) {
+        setMbrActionNotice(
+          `Desktop scan cancelled (${res.entries.length} discovered item(s) kept).`,
+        );
+      } else if (res.deletedLookupStatus === 'needs-admin') {
         const driveLabel =
           typeof res.backingDrive === 'string'
             ? res.backingDrive
             : res.backingDrive?.devicePath || 'the backing drive';
         setMbrActionNotice(
-          `Indexed ${mapped.length} Desktop / Shadow Copy files. Run as Administrator to also search emptied deleted files on ${driveLabel}.`,
+          `Indexed ${res.entries.length} Desktop / Shadow Copy files. Run as Administrator to also search emptied deleted files on ${driveLabel}.`,
         );
       } else if (res.deletedLookupStatus === 'io-error') {
         setMbrActionNotice(
-          `Indexed ${mapped.length} Desktop / Shadow Copy files, but raw NTFS metadata lookup failed with an I/O or volume lock error.`,
+          `Indexed ${res.entries.length} Desktop / Shadow Copy files, but raw NTFS metadata lookup failed with an I/O or volume lock error.`,
         );
-      } else if (mapped.length === 0) {
+      } else if (res.entries.length === 0) {
         setMbrActionNotice(
           'No live or deleted Desktop metadata entries found. Select the backing physical drive on Home with Quick + Deep Scan to carve unlinked file signatures.',
         );
@@ -1568,37 +1870,39 @@ export const App: React.FC = () => {
       return;
     }
     try {
-      const res = await bridge.scanRecycleBin(scanMode);
+      if (!diskName) setDiskName('Recycle Bin ($Recycle.Bin)');
+      const res = await runNativeLocationScan({
+        label: 'Recycle Bin ($Recycle.Bin)',
+        sourceKind: 'recycle-bin',
+        targetNode: { kind: 'recycle-bin' },
+        invoke: (scanId) => bridge.scanRecycleBin(scanMode, scanId),
+      });
+      if (!res) return;
       if (res.warnings && res.warnings.length > 0) {
         setScanWarnings(Array.from(new Set(res.warnings)));
       }
-      const mapped = res.entries.map((e) => mapNativeEntryToExplorerItem(e));
-      if (!diskName) setDiskName('Recycle Bin ($Recycle.Bin)');
-      setLocationItems((prev) => [
-        ...mapped,
-        ...prev.filter((i) => i.sourceKind !== 'recycle-bin'),
-      ]);
-      setFocusedFileId(mapped[0]?.id ?? null);
-      setActiveScreen('explorer');
-      navigateToNode({ kind: 'recycle-bin' });
-      if (res.deletedLookupStatus === 'needs-admin') {
+      if (res.cancelled) {
+        setMbrActionNotice(
+          `Recycle Bin scan cancelled (${res.entries.length} discovered item(s) kept).`,
+        );
+      } else if (res.deletedLookupStatus === 'needs-admin') {
         const drvList = res.needsAdminVolumes?.join(', ') || (typeof res.backingDrive === 'string' ? res.backingDrive : 'the NTFS drives');
         setMbrActionNotice(
-          `Found ${mapped.length} live/Shadow Copy items in $Recycle.Bin. Run as Administrator to also scan emptied Recycle Bin $MFT / $UsnJrnl records on ${drvList}.`,
+          `Found ${res.entries.length} live/Shadow Copy items in $Recycle.Bin. Run as Administrator to also scan emptied Recycle Bin $MFT / $UsnJrnl records on ${drvList}.`,
         );
       } else if (res.deletedLookupStatus === 'io-error') {
         setMbrActionNotice(
-          `Found ${mapped.length} live/Shadow Copy items in $Recycle.Bin, but raw NTFS metadata lookup encountered an I/O or volume lock error.`,
+          `Found ${res.entries.length} live/Shadow Copy items in $Recycle.Bin, but raw NTFS metadata lookup encountered an I/O or volume lock error.`,
         );
       } else if (res.deletedLookupStatus === 'partial') {
         setMbrActionNotice(
-          `Recycle Bin scan recovered ${mapped.length} items (${res.liveCount ?? 0} in-bin, ${res.vssCount ?? 0} Shadow Copy, ${res.emptiedCount ?? 0} emptied from ${res.scannedVolumes?.join(', ') || 'NTFS'}). Run as Administrator to also scan ${res.needsAdminVolumes?.join(', ')}.`,
+          `Recycle Bin scan recovered ${res.entries.length} items (${res.liveCount ?? 0} in-bin, ${res.vssCount ?? 0} Shadow Copy, ${res.emptiedCount ?? 0} emptied from ${res.scannedVolumes?.join(', ') || 'NTFS'}). Run as Administrator to also scan ${res.needsAdminVolumes?.join(', ')}.`,
         );
       } else if (res.deletedLookupStatus === 'scanned' && (res.emptiedCount || res.vssCount)) {
         setMbrActionNotice(
-          `Recycle Bin deep scan recovered ${mapped.length} items across ${res.scannedVolumes?.join(', ') || 'NTFS'} (${res.liveCount ?? 0} in-bin, ${res.vssCount ?? 0} Shadow Copy, ${res.emptiedCount ?? 0} emptied $MFT/$UsnJrnl records).`,
+          `Recycle Bin deep scan recovered ${res.entries.length} items across ${res.scannedVolumes?.join(', ') || 'NTFS'} (${res.liveCount ?? 0} in-bin, ${res.vssCount ?? 0} Shadow Copy, ${res.emptiedCount ?? 0} emptied $MFT/$UsnJrnl records).`,
         );
-      } else if (mapped.length === 0) {
+      } else if (res.entries.length === 0) {
         setMbrActionNotice(
           `No live or emptied Recycle Bin metadata entries found${res.scannedVolumes?.length ? ` on ${res.scannedVolumes.join(', ')}` : ''}. Select the physical drive on Home with Quick + Deep Scan to carve deleted signatures directly.`,
         );
@@ -1899,6 +2203,34 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleUpdateFileItem = useCallback(
+    (id: string, patch: Partial<ExplorerFileItem>) => {
+      const applyPatch = (list: ExplorerFileItem[]) => {
+        let changed = false;
+        const next = list.map((item) => {
+          if (item.id !== id) return item;
+          changed = true;
+          const nextData = patch.data ?? item.data;
+          const nextFp =
+            patch.contentFingerprint ??
+            item.contentFingerprint ??
+            (nextData.byteLength > 0 ? computeContentFingerprint(item.size, nextData) : undefined);
+          return {
+            ...item,
+            ...patch,
+            data: nextData,
+            contentFingerprint: nextFp,
+          };
+        });
+        return changed ? next : list;
+      };
+      setCarvedItems(applyPatch);
+      setLocationItems(applyPatch);
+      setFidentifyItems(applyPatch);
+    },
+    [],
+  );
+
   const handleRepairFile = async (
     target: ExplorerFileItem,
     referenceBytes?: Uint8Array,
@@ -2087,6 +2419,10 @@ export const App: React.FC = () => {
             offset: item.sourceRef.offset,
             size: item.sourceRef.size,
             runs: item.sourceRef.runs,
+            compressedRuns: item.sourceRef.compressedRuns,
+            compressionUnitClusters: item.sourceRef.compressionUnitClusters,
+            volStart: item.sourceRef.volStart,
+            clusterBytes: item.sourceRef.clusterBytes,
             tskInode: item.sourceRef.tskInode,
             tskOffset: item.sourceRef.tskOffset,
             sectorSize: item.sourceRef.sectorSize,
@@ -2123,19 +2459,27 @@ export const App: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const deferredAllItems = useDeferredValue(allItems);
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const deferredDeletedFilter = useDeferredValue(deletedFilter);
+  const deferredStatusFilter = useDeferredValue(statusFilter);
+  const deferredLikelihoodFilter = useDeferredValue(likelihoodFilter);
+  const deferredSizeFilter = useDeferredValue(sizeFilter);
+  const deferredHideDuplicates = useDeferredValue(hideDuplicates);
+
   // Filter + Sort visible center pane files
   const visibleItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const filtered = allItems.filter((item) => {
+    const q = deferredSearchQuery.trim().toLowerCase();
+    const filtered = deferredAllItems.filter((item) => {
       if (!itemMatchesNode(item, selectedNode)) return false;
-      if (deletedFilter === 'deleted' && item.isDeleted !== true) return false;
-      if (deletedFilter === 'existing' && item.isDeleted !== false) return false;
-      if (statusFilter === 'ok' && item.status !== 'OK') return false;
-      if (statusFilter === 'truncated' && item.status === 'OK') return false;
-      if (likelihoodFilter !== 'all' && item.recoveryTier !== likelihoodFilter) return false;
-      if (sizeFilter === 'small' && item.size >= 2048) return false;
-      if (sizeFilter === 'medium' && (item.size < 2048 || item.size > 102400)) return false;
-      if (sizeFilter === 'large' && item.size <= 102400) return false;
+      if (deferredDeletedFilter === 'deleted' && item.isDeleted !== true) return false;
+      if (deferredDeletedFilter === 'existing' && item.isDeleted !== false) return false;
+      if (deferredStatusFilter === 'ok' && item.status !== 'OK') return false;
+      if (deferredStatusFilter === 'truncated' && item.status === 'OK') return false;
+      if (deferredLikelihoodFilter !== 'all' && item.recoveryTier !== deferredLikelihoodFilter) return false;
+      if (deferredSizeFilter === 'small' && item.size >= 2048) return false;
+      if (deferredSizeFilter === 'medium' && (item.size < 2048 || item.size > 102400)) return false;
+      if (deferredSizeFilter === 'large' && item.size <= 102400) return false;
       if (q) {
         const hay = `${item.filename} ${item.extension} ${item.partitionName} ${item.description}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -2168,7 +2512,7 @@ export const App: React.FC = () => {
       return sortDir === 'asc' ? cmp : -cmp;
     });
 
-    if (!hideDuplicates) return filtered;
+    if (!deferredHideDuplicates) return filtered;
 
     const seen = new Set<string>();
     const deduped: ExplorerFileItem[] = [];
@@ -2182,14 +2526,14 @@ export const App: React.FC = () => {
     }
     return deduped;
   }, [
-    allItems,
+    deferredAllItems,
     selectedNode,
-    deletedFilter,
-    statusFilter,
-    likelihoodFilter,
-    sizeFilter,
-    hideDuplicates,
-    searchQuery,
+    deferredDeletedFilter,
+    deferredStatusFilter,
+    deferredLikelihoodFilter,
+    deferredSizeFilter,
+    deferredHideDuplicates,
+    deferredSearchQuery,
     sortKey,
     sortDir,
   ]);
@@ -2290,6 +2634,10 @@ export const App: React.FC = () => {
             offset: item.sourceRef.offset,
             size: item.sourceRef.size,
             runs: item.sourceRef.runs,
+            compressedRuns: item.sourceRef.compressedRuns,
+            compressionUnitClusters: item.sourceRef.compressionUnitClusters,
+            volStart: item.sourceRef.volStart,
+            clusterBytes: item.sourceRef.clusterBytes,
             tskInode: item.sourceRef.tskInode,
             tskOffset: item.sourceRef.tskOffset,
             sectorSize: item.sourceRef.sectorSize,
@@ -2774,11 +3122,8 @@ export const App: React.FC = () => {
     !paranoid ||
     !keepCorrupted ||
     unallocatedOnly ||
-    hideDuplicates ||
+    lostScanMode !== 'adaptive' ||
     deletedFilter !== 'all' ||
-    statusFilter !== 'all' ||
-    likelihoodFilter !== 'all' ||
-    sizeFilter !== 'all' ||
     enabledFormats.size !== FILE_FORMATS.filter((f) => f.enableByDefault).length;
 
   const truncatedVideoCount = useMemo(
@@ -3096,7 +3441,7 @@ export const App: React.FC = () => {
             {/* Right Toolbar: Deleted Toggle, Sort By, Group By, View Toggle, Filter & Search */}
             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <div
-                className="flex items-center bg-[#262B36] rounded border border-[#343A48] p-0.5 text-[11px]"
+                className="flex items-center bg-[#262B36] rounded border border-[#343A48] p-0.5 text-[11px] shrink-0"
                 role="group"
                 aria-label="Deletion visibility"
               >
@@ -3119,6 +3464,62 @@ export const App: React.FC = () => {
                   </button>
                 ))}
               </div>
+
+              <select
+                aria-label="Visible file integrity"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as 'all' | 'ok' | 'truncated')}
+                className="px-2 py-1 rounded bg-[#262B36] border border-[#343A48] text-[11px] text-slate-200 focus:outline-none focus:border-[#3A7AFE] cursor-pointer whitespace-nowrap shrink-0"
+                title="Filter by file integrity"
+              >
+                <option value="all" className="bg-[#222630] text-slate-100">Integrity: All</option>
+                <option value="ok" className="bg-[#222630] text-slate-100">Intact Only</option>
+                <option value="truncated" className="bg-[#222630] text-slate-100">Truncated / Repairable</option>
+              </select>
+
+              <select
+                aria-label="Recovery health tier"
+                value={likelihoodFilter}
+                onChange={(e) =>
+                  setLikelihoodFilter(e.target.value as 'all' | RecoveryLikelihoodTier)
+                }
+                className="px-2 py-1 rounded bg-[#262B36] border border-[#343A48] text-[11px] text-slate-200 focus:outline-none focus:border-[#3A7AFE] cursor-pointer whitespace-nowrap shrink-0"
+                title="Filter by recovery health tier"
+              >
+                <option value="all" className="bg-[#222630] text-slate-100">Health: All</option>
+                <option value="high" className="bg-[#222630] text-slate-100">High (85–100%)</option>
+                <option value="medium" className="bg-[#222630] text-slate-100">Fair (50–84%)</option>
+                <option value="low" className="bg-[#222630] text-slate-100">Low (&lt; 50%)</option>
+              </select>
+
+              <select
+                aria-label="File size range"
+                value={sizeFilter}
+                onChange={(e) =>
+                  setSizeFilter(e.target.value as 'all' | 'small' | 'medium' | 'large')
+                }
+                className="px-2 py-1 rounded bg-[#262B36] border border-[#343A48] text-[11px] text-slate-200 focus:outline-none focus:border-[#3A7AFE] cursor-pointer whitespace-nowrap shrink-0"
+                title="Filter by file size range"
+              >
+                <option value="all" className="bg-[#222630] text-slate-100">Size: Any</option>
+                <option value="small" className="bg-[#222630] text-slate-100">Small (&lt; 2 KB)</option>
+                <option value="medium" className="bg-[#222630] text-slate-100">Medium (2–100 KB)</option>
+                <option value="large" className="bg-[#222630] text-slate-100">Large (&gt; 100 KB)</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setHideDuplicates((v) => !v)}
+                aria-pressed={hideDuplicates}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                  hideDuplicates
+                    ? 'bg-[#3A7AFE]/20 border-[#3A7AFE] text-[#60A5FA]'
+                    : 'bg-[#262B36] border-[#343A48] text-slate-300 hover:bg-[#2F3644]'
+                }`}
+                title="Hide duplicate files matching byte size + 64 KiB CRC-32 fingerprint"
+              >
+                Hide Dupes
+              </button>
 
               <div className="flex items-center bg-[#262B36] rounded border border-[#343A48] overflow-hidden text-[11px] shrink-0">
                 <select
@@ -3236,9 +3637,10 @@ export const App: React.FC = () => {
                     ? 'bg-[#3A7AFE]/20 border-[#3A7AFE] text-[#60A5FA]'
                     : 'bg-[#262B36] border-[#343A48] text-slate-200 hover:bg-[#2F3644]'
                 }`}
+                title="Scan Engine & Format Options"
               >
                 <Filter className="w-3.5 h-3.5" />
-                Filter
+                Scan Options
               </button>
 
               <div className="relative w-44 xl:w-52 shrink-0">
@@ -3352,6 +3754,37 @@ export const App: React.FC = () => {
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
+            </div>
+          )}
+
+          {locationScanState && (
+            <div className="mx-3 mt-2.5 px-3.5 py-2 rounded-md bg-[#232B3D] border border-[#3B4C70] text-slate-100 text-xs flex items-center justify-between gap-3 animate-slide-down">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FolderOpen className="w-4 h-4 text-[#60A5FA] shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-medium truncate">
+                    Scanning {locationScanState.label} · {locationScanState.foundCount.toLocaleString()} item(s) streamed
+                  </div>
+                  {locationScanState.currentPath && (
+                    <div className="text-[11px] text-slate-400 font-mono truncate">
+                      {locationScanState.currentPath}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const bridge = getDesktopBridge();
+                  if (bridge && locationScanState.scanId) {
+                    void bridge.cancelLocationScan?.(locationScanState.scanId).catch(() => {});
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 hover:bg-rose-500/30 font-medium whitespace-nowrap shrink-0"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                Stop Scan
+              </button>
             </div>
           )}
 
@@ -3780,6 +4213,7 @@ export const App: React.FC = () => {
           scannedDevicePath={scannedDevicePath}
           onRestorePartitionToMbr={(p) => handleRestorePartitionToMbr(p)}
           onRepairFile={handleRepairFile}
+          onUpdateFileItem={handleUpdateFileItem}
           onNotifyError={setLoadError}
           onBitLockerUnlocked={() => {
             if (nativeDriveTargetRef.current) {
@@ -4142,22 +4576,16 @@ export const App: React.FC = () => {
           keepCorrupted={keepCorrupted}
           enabledFormats={enabledFormats}
           deletedFilter={deletedFilter}
-          statusFilter={statusFilter}
-          likelihoodFilter={likelihoodFilter}
-          sizeFilter={sizeFilter}
-          hideDuplicates={hideDuplicates}
           unallocatedOnly={unallocatedOnly}
+          lostScanMode={lostScanMode}
           gridThumbSize={gridThumbSize}
           onChangeBlockSize={setBlockSize}
           onChangeParanoid={setParanoid}
           onChangeKeepCorrupted={setKeepCorrupted}
           onChangeEnabledFormats={setEnabledFormats}
           onChangeDeletedFilter={setDeletedFilter}
-          onChangeStatusFilter={setStatusFilter}
-          onChangeLikelihoodFilter={setLikelihoodFilter}
-          onChangeSizeFilter={setSizeFilter}
-          onChangeHideDuplicates={setHideDuplicates}
           onChangeUnallocatedOnly={setUnallocatedOnly}
+          onChangeLostScanMode={setLostScanMode}
           onChangeGridThumbSize={setGridThumbSize}
           onApplyAndRescan={() => {
             if (nativeDriveTargetRef.current) {
@@ -4199,6 +4627,7 @@ export const App: React.FC = () => {
       {lostModalOpen && lostPartitions.length > 0 && (
         <LostPartitionsModal
           lostPartitions={lostPartitions}
+          lostScanMode={lostScanMode}
           canRestoreMbr={canRestoreMbr}
           restoreDisabledReason={restoreDisabledReason}
           onInspectLostPartition={(p) => {
@@ -4206,6 +4635,28 @@ export const App: React.FC = () => {
             setFocusedFileId(null);
           }}
           onRestoreToMbr={(p) => handleRestorePartitionToMbr(p)}
+          onRunFullPartitionSearch={() => {
+            setLostScanMode('full');
+            const bridge = getDesktopBridge();
+            const target = nativeDriveTargetRef.current;
+            if (bridge && target) {
+              void bridge
+                .scanLostPartitions({
+                  devicePath: target.devicePath,
+                  totalBytes: target.totalBytes,
+                  lostScanMode: 'full',
+                })
+                .then((lostRes) => {
+                  if (lostRes.partitions && lostRes.partitions.length > 0) {
+                    setExtraLostPartitions(lostRes.partitions);
+                  }
+                  if (lostRes.warnings && lostRes.warnings.length > 0) {
+                    setScanWarnings((prev) => Array.from(new Set([...prev, ...lostRes.warnings])));
+                  }
+                })
+                .catch(() => {});
+            }
+          }}
           onClose={() => setLostModalOpen(false)}
         />
       )}

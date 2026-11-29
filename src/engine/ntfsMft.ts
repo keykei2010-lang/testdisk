@@ -35,6 +35,8 @@ export interface MftDeletedRecord {
   overwritten: boolean;
   overwrittenClusters: number;
   totalClusters: number;
+  ntfsCompressed?: boolean;
+  ntfsEncrypted?: boolean;
   reconstructedBytes: Uint8Array;
 }
 
@@ -133,6 +135,8 @@ export function parseSingleMftRecord(
   modifiedAtMs?: number;
   residentData: Uint8Array | null;
   runs: NtfsClusterRun[];
+  ntfsCompressed?: boolean;
+  ntfsEncrypted?: boolean;
 } | null {
   if (rawRecord.length < 1024) return null;
   if (
@@ -188,7 +192,9 @@ export function parseSingleMftRecord(
   let modifiedAtMs: number | undefined;
   let fileSize = 0;
   let residentData: Uint8Array | null = null;
-  let runs: NtfsClusterRun[] = [];
+  const runFragments: { lowestVcn: number; runs: NtfsClusterRun[] }[] = [];
+  let ntfsCompressed = false;
+  let ntfsEncrypted = false;
 
   while (pos + 16 <= usedBytes) {
     const attrType = dv.getUint32(pos, true);
@@ -198,6 +204,7 @@ export function parseSingleMftRecord(
 
     const form = work[pos + 8];
     const nameLen = work[pos + 9];
+    const attrFlags = dv.getUint16(pos + 12, true);
 
     if (attrType === 0x10 && form === 0 && pos + 24 <= usedBytes) {
       const valOffset = dv.getUint16(pos + 20, true);
@@ -205,6 +212,11 @@ export function parseSingleMftRecord(
       if (pos + valOffset + 32 <= pos + attrLen && valLen >= 32) {
         const siMod = filetimeToUnixMs(dv, pos + valOffset + 8);
         if (siMod !== undefined) modifiedAtMs = siMod;
+        if (valLen >= 36 && pos + valOffset + 36 <= pos + attrLen) {
+          const filePerm = dv.getUint32(pos + valOffset + 32, true);
+          if ((filePerm & 0x0800) !== 0) ntfsCompressed = true;
+          if ((filePerm & 0x4000) !== 0) ntfsEncrypted = true;
+        }
       }
     } else if (attrType === 0x30 && form === 0 && pos + 24 <= usedBytes) {
       const valOffset = dv.getUint16(pos + 20, true);
@@ -228,6 +240,8 @@ export function parseSingleMftRecord(
         }
       }
     } else if (attrType === 0x80 && nameLen === 0) {
+      if ((attrFlags & 0x0001) !== 0) ntfsCompressed = true;
+      if ((attrFlags & 0x4000) !== 0) ntfsEncrypted = true;
       if (form === 0 && pos + 24 <= pos + attrLen) {
         const valLen = dv.getUint32(pos + 16, true);
         const valOffset = dv.getUint16(pos + 20, true);
@@ -246,12 +260,20 @@ export function parseSingleMftRecord(
         }
         if (pos + mpOffset < pos + attrLen) {
           const decoded = decodeNtfsRunlist(work, pos + mpOffset, pos + attrLen, lowestVcn, highestVcn);
-          runs = runs.length > 0 ? [...runs, ...decoded] : decoded;
+          if (decoded.length > 0) {
+            runFragments.push({ lowestVcn, runs: decoded });
+          }
         }
       }
     }
 
     pos += attrLen;
+  }
+
+  runFragments.sort((a, b) => a.lowestVcn - b.lowestVcn);
+  const runs: NtfsClusterRun[] = [];
+  for (const frag of runFragments) {
+    for (const r of frag.runs) runs.push(r);
   }
 
   if (!filename) return null;
@@ -270,6 +292,8 @@ export function parseSingleMftRecord(
     modifiedAtMs,
     residentData,
     runs,
+    ntfsCompressed,
+    ntfsEncrypted,
   };
 }
 
@@ -522,6 +546,8 @@ export function scanNtfsMftRecordsInBuffer(
       overwritten,
       overwrittenClusters,
       totalClusters,
+      ntfsCompressed: parsed.ntfsCompressed,
+      ntfsEncrypted: parsed.ntfsEncrypted,
       reconstructedBytes,
     });
   }

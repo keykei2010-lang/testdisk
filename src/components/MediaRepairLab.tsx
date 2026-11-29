@@ -215,22 +215,24 @@ export const MediaRepairLab: React.FC<MediaRepairLabProps> = ({ onOpenUnknownFil
             previewUrl = blobUrl;
           }
           setItems((prev) =>
-            prev.map((x) =>
-              x.id === item.id
-                ? {
-                    ...x,
-                    status: 'repaired',
-                    tierLabel: res.ok ? res.tier : 'exif-preview',
-                    resultNote: res.note,
-                    repairedBytes: res.repairedBytes,
-                    repairedSize: res.repairedSize || res.salvagedPreviewBytes?.length,
-                    salvagedPreviewBytes: res.salvagedPreviewBytes,
-                    previewUrl,
-                    previewIsVideo,
-                    previewFailed: false,
-                  }
-                : x,
-            ),
+            prev.map((x) => {
+              if (x.id !== item.id) return x;
+              if (x.previewUrl && x.previewUrl !== previewUrl && x.previewUrl.startsWith('blob:')) {
+                URL.revokeObjectURL(x.previewUrl);
+              }
+              return {
+                ...x,
+                status: 'repaired',
+                tierLabel: res.ok ? res.tier : 'exif-preview',
+                resultNote: res.note,
+                repairedBytes: res.repairedBytes,
+                repairedSize: res.repairedSize || res.salvagedPreviewBytes?.length,
+                salvagedPreviewBytes: res.salvagedPreviewBytes,
+                previewUrl,
+                previewIsVideo,
+                previewFailed: false,
+              };
+            }),
           );
           return;
         }
@@ -300,22 +302,24 @@ export const MediaRepairLab: React.FC<MediaRepairLabProps> = ({ onOpenUnknownFil
       }
 
       setItems((prev) =>
-        prev.map((x) =>
-          x.id === item.id
-            ? {
-                ...x,
-                status: 'repaired',
-                tierLabel: rep.repaired ? 'structural-ts' : 'exif-preview',
-                resultNote: rep.note,
-                repairedBytes: rep.repaired ? rep.data : undefined,
-                repairedSize: rep.repaired ? rep.data.length : rep.salvagedPreviewBytes?.length,
-                salvagedPreviewBytes: rep.salvagedPreviewBytes,
-                previewUrl,
-                previewIsVideo,
-                previewFailed: false,
-              }
-            : x,
-        ),
+        prev.map((x) => {
+          if (x.id !== item.id) return x;
+          if (x.previewUrl && x.previewUrl !== previewUrl && x.previewUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(x.previewUrl);
+          }
+          return {
+            ...x,
+            status: 'repaired',
+            tierLabel: rep.repaired ? 'structural-ts' : 'exif-preview',
+            resultNote: rep.note,
+            repairedBytes: rep.repaired ? rep.data : undefined,
+            repairedSize: rep.repaired ? rep.data.length : rep.salvagedPreviewBytes?.length,
+            salvagedPreviewBytes: rep.salvagedPreviewBytes,
+            previewUrl,
+            previewIsVideo,
+            previewFailed: false,
+          };
+        }),
       );
     } catch (err) {
       setItems((prev) =>

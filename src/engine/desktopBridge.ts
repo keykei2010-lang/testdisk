@@ -40,6 +40,11 @@ export interface NativeScannedEntry {
   ntfsCompressed?: boolean;
   ntfsEncrypted?: boolean;
   runs?: { offset: number; length: number }[];
+  compressedRuns?: { lcn: number; clusterCount: number }[];
+  compressionUnitClusters?: number;
+  volStart?: number;
+  clusterBytes?: number;
+  needsHeaderSample?: boolean;
   tskInode?: string;
   tskOffset?: number;
   sectorSize?: number;
@@ -70,6 +75,22 @@ export interface NativeScanProgressEvent {
 export interface NativeScanBatchEvent {
   scanId: string;
   entries: NativeScannedEntry[];
+}
+
+export interface NativeScanCrcBatchEvent {
+  scanId: string;
+  updates: {
+    id: string;
+    discoveryCrc32?: number;
+    headerSample?: Uint8Array;
+  }[];
+}
+
+export interface LocationScanProgressEvent {
+  scanId: string;
+  foundCount: number;
+  currentPath?: string;
+  phase?: string;
 }
 
 export interface DriveScanResult {
@@ -104,6 +125,7 @@ export interface LocationScanResponse {
   liveCount?: number;
   vssCount?: number;
   emptiedCount?: number;
+  cancelled?: boolean;
   warnings?: string[];
 }
 
@@ -136,6 +158,10 @@ export interface NativeRecoverRequestItem {
   offset: number;
   size: number;
   runs?: { offset: number; length: number }[];
+  compressedRuns?: { lcn: number; clusterCount: number }[];
+  compressionUnitClusters?: number;
+  volStart?: number;
+  clusterBytes?: number;
   tskInode?: string;
   tskOffset?: number;
   sectorSize?: number;
@@ -204,7 +230,20 @@ export interface DesktopBridge {
     tskOffset?: number,
     sectorSize?: number,
     runs?: { offset: number; length: number }[],
+    ntfsCompressed?: boolean,
+    compressedRuns?: { lcn: number; clusterCount: number }[],
+    volStart?: number,
+    clusterBytes?: number,
   ) => Promise<Uint8Array>;
+  hydrateEntrySample?: (params: {
+    devicePath: string;
+    offset?: number;
+    size?: number;
+    runs?: { offset: number; length: number }[];
+    sectorSize?: number;
+    tskInode?: string;
+    tskOffset?: number;
+  }) => Promise<{ headerSample: Uint8Array; discoveryCrc32?: number }>;
   readDiskBytesDetailed?: (
     devicePath: string,
     startByte?: number,
@@ -225,12 +264,20 @@ export interface DesktopBridge {
   identifyFilesNative: (filePaths: string[]) => Promise<Record<string, string>>;
   pickDiskImage: () => Promise<{ path: string; name: string; sizeBytes: number } | null>;
   pickFolder: () => Promise<string | null>;
-  scanFolder: (folderPath: string, scanMode?: 'quick' | 'full') => Promise<LocationScanResponse>;
-  scanRecycleBin: (scanMode?: 'quick' | 'full') => Promise<LocationScanResponse>;
-  scanDesktop: (scanMode?: 'quick' | 'full') => Promise<LocationScanResponse>;
+  scanFolder: (
+    folderPath: string,
+    scanMode?: 'quick' | 'full',
+    scanId?: string,
+  ) => Promise<LocationScanResponse>;
+  scanRecycleBin: (scanMode?: 'quick' | 'full', scanId?: string) => Promise<LocationScanResponse>;
+  scanDesktop: (scanMode?: 'quick' | 'full', scanId?: string) => Promise<LocationScanResponse>;
+  cancelLocationScan?: (scanId: string) => Promise<void>;
+  onLocationScanProgress?: (cb: (ev: LocationScanProgressEvent) => void) => () => void;
+  onLocationScanBatch?: (cb: (ev: NativeScanBatchEvent) => void) => () => void;
   scanLostPartitions: (params: {
     devicePath: string;
     totalBytes?: number;
+    lostScanMode?: 'adaptive' | 'full';
   }) => Promise<LostPartitionScanResponse>;
   startDriveScan: (params: {
     scanId: string;
@@ -249,6 +296,7 @@ export interface DesktopBridge {
   cancelDriveScan: (scanId: string) => Promise<void>;
   onDriveScanProgress: (cb: (ev: NativeScanProgressEvent) => void) => () => void;
   onDriveScanBatch: (cb: (ev: NativeScanBatchEvent) => void) => () => void;
+  onDriveScanCrcBatch?: (cb: (ev: NativeScanCrcBatchEvent) => void) => () => void;
   recoverFilesToFolder: (params: {
     destinationDir: string | null;
     items: NativeRecoverRequestItem[];
@@ -285,8 +333,14 @@ export interface DesktopBridge {
 
 export function sortWindowsDrivesLikeThisPc(drives: WindowsDriveInfo[]): WindowsDriveInfo[] {
   const normalizeLetter = (raw: string): string => {
-    const m = String(raw || '').trim().toUpperCase().match(/^([A-Z]):?/);
-    return m ? `${m[1]}:` : String(raw || '').trim().toUpperCase();
+    const cleaned = String(raw || '')
+      .split('')
+      .filter((ch) => ch.charCodeAt(0) >= 0x20)
+      .join('')
+      .trim()
+      .toUpperCase();
+    const m = cleaned.match(/([A-Z]):?/);
+    return m ? `${m[1]}:` : '';
   };
 
   return drives

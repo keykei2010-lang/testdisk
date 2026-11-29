@@ -140,11 +140,46 @@ function concatUint8(chunks: Uint8Array[]): Uint8Array {
  */
 export function closeTruncatedXmlOrHtml(rawText: string, isHtml = false): { text: string; closedCount: number } {
   let text = rawText.replace(/\0+$/g, '');
-  // Cut incomplete trailing tag like "<w:t xml:"
-  const lastLt = text.lastIndexOf('<');
-  const lastGt = text.lastIndexOf('>');
-  if (lastLt > lastGt && lastLt !== -1) {
-    text = text.slice(0, lastLt);
+  let scanIdx = 0;
+  let openTagStart = -1;
+  let inQuote = '';
+  while (scanIdx < text.length) {
+    const ch = text[scanIdx];
+    if (openTagStart >= 0) {
+      if (inQuote) {
+        if (ch === inQuote) inQuote = '';
+      } else if (ch === '"' || ch === "'") {
+        inQuote = ch;
+      } else if (ch === '>') {
+        openTagStart = -1;
+      }
+      scanIdx++;
+    } else if (ch === '<') {
+      if (text.startsWith('<!--', scanIdx)) {
+        const end = text.indexOf('-->', scanIdx + 4);
+        if (end < 0) {
+          text = text.slice(0, scanIdx);
+          break;
+        }
+        scanIdx = end + 3;
+      } else if (text.startsWith('<![CDATA[', scanIdx)) {
+        const end = text.indexOf(']]>', scanIdx + 9);
+        if (end < 0) {
+          text = text.slice(0, scanIdx);
+          break;
+        }
+        scanIdx = end + 3;
+      } else {
+        openTagStart = scanIdx;
+        inQuote = '';
+        scanIdx++;
+      }
+    } else {
+      scanIdx++;
+    }
+  }
+  if (openTagStart >= 0) {
+    text = text.slice(0, openTagStart);
   }
 
   const voidTags = isHtml
@@ -152,16 +187,18 @@ export function closeTruncatedXmlOrHtml(rawText: string, isHtml = false): { text
     : new Set<string>();
 
   const stack: string[] = [];
-  const tagRe = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<![^>]*>|<\/?\s*([A-Za-z_][\w:.-]*)([^>]*)>/g;
+  const tagRe =
+    /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<![^>]*>|<\/?\s*([A-Za-z_][\w:.-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
   let m: RegExpExecArray | null;
   while ((m = tagRe.exec(text)) !== null) {
     const full = m[0];
     const name = m[1];
+    const attrs = m[2] || '';
     if (!name) continue;
     if (full.startsWith('</')) {
       const idx = stack.lastIndexOf(name);
       if (idx !== -1) stack.splice(idx, 1);
-    } else if (!full.endsWith('/>') && !voidTags.has(name.toLowerCase())) {
+    } else if (!attrs.trimEnd().endsWith('/') && !voidTags.has(name.toLowerCase())) {
       stack.push(name);
     }
   }
@@ -169,7 +206,7 @@ export function closeTruncatedXmlOrHtml(rawText: string, isHtml = false): { text
   if (stack.length === 0) {
     return { text, closedCount: 0 };
   }
-  const closing = stack
+  const closing = [...stack]
     .reverse()
     .map((t) => `</${t}>`)
     .join('');
@@ -365,13 +402,14 @@ export function repairZipContainerBuffer(raw: Uint8Array, ext = 'zip'): NonMedia
   }
   const cdBuf = concatUint8(cdChunks);
 
+  const clampedCount = Math.min(0xffff, entries.length);
   const eocd = new Uint8Array(22);
   eocd[0] = 0x50;
   eocd[1] = 0x4b;
   eocd[2] = 0x05;
   eocd[3] = 0x06;
-  writeU16LE(eocd, 8, entries.length);
-  writeU16LE(eocd, 10, entries.length);
+  writeU16LE(eocd, 8, clampedCount);
+  writeU16LE(eocd, 10, clampedCount);
   writeU32LE(eocd, 12, cdBuf.length);
   writeU32LE(eocd, 16, cdStart);
 
@@ -861,9 +899,9 @@ export function repairStructuredTextBuffer(raw: Uint8Array, ext: string): NonMed
       if (inStr) repairedText += '"';
       repairedText = repairedText.replace(/,\s*$/, '');
       if (stack.length > 0) {
-        // Also drop hanging colon/key if ending like `"key":`
-        repairedText = repairedText.replace(/,?\s*"[^"]*"\s*:\s*$/, '');
-        repairedText += stack.reverse().join('');
+        // Drop dangling object key if JSON ended right after `"key"` or `"key":`
+        repairedText = repairedText.replace(/,?\s*"(?:\\.|[^"\\])*"\s*(?::\s*)?$/, '');
+        repairedText += [...stack].reverse().join('');
       }
       try {
         JSON.parse(repairedText);

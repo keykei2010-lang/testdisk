@@ -653,6 +653,15 @@ function scanMdatMediaSamples(
     let steps = 0;
     while (probePos + 6 <= payload.length && steps < 48) {
       steps++;
+      if (
+        (payload[probePos] === 0 && payload[probePos + 1] === 0 && payload[probePos + 2] === 1) ||
+        (payload[probePos] === 0 &&
+          payload[probePos + 1] === 0 &&
+          payload[probePos + 2] === 0 &&
+          payload[probePos + 3] === 1)
+      ) {
+        break;
+      }
       const nl = readU32BE(payload, probePos);
       if (nl >= 2 && nl <= 4 * 1024 * 1024 && probePos + 4 + nl <= payload.length) {
         const b0 = payload[probePos + 4];
@@ -702,9 +711,12 @@ function scanMdatMediaSamples(
       }
     }
 
+    const isAnnexBAtPos =
+      (payload[pos] === 0 && payload[pos + 1] === 0 && payload[pos + 2] === 1) ||
+      (payload[pos] === 0 && payload[pos + 1] === 0 && payload[pos + 2] === 0 && payload[pos + 3] === 1);
     const nalLen = readU32BE(payload, pos);
     const maxReasonableLen = Math.min(16 * 1024 * 1024, payload.length - pos - 4);
-    if (nalLen >= 1 && nalLen <= maxReasonableLen) {
+    if (!isAnnexBAtPos && nalLen >= 1 && nalLen <= maxReasonableLen) {
       const b0 = payload[pos + 4];
       const forbiddenBit = (b0 & 0x80) !== 0;
 

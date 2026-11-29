@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useState } from 'react';
 import {
   Archive,
   ChevronDown,
@@ -219,6 +219,8 @@ export const ExplorerSidebar: React.FC<ExplorerSidebarProps> = React.memo(({
   const [expandedPartitions, setExpandedPartitions] = useState<Set<string>>(() => new Set());
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
 
+  const deferredItems = useDeferredValue(allItems);
+  const deferredCheckedIds = useDeferredValue(checkedIds);
   const selectedKey = treeNodeKey(selectedNode);
 
   const sidebarMetrics = useMemo(() => {
@@ -238,8 +240,8 @@ export const ExplorerSidebar: React.FC<ExplorerSidebarProps> = React.memo(({
     };
 
     const isPathMode = treeMode === 'path';
-    for (const item of allItems) {
-      const isChecked = checkedIds.has(item.id);
+    for (const item of deferredItems) {
+      const isChecked = deferredCheckedIds.has(item.id);
       const extMap = byFamily.get(item.family);
       if (extMap) {
         extMap.set(item.extension, (extMap.get(item.extension) ?? 0) + 1);
@@ -282,7 +284,7 @@ export const ExplorerSidebar: React.FC<ExplorerSidebarProps> = React.memo(({
       recycleCount: countsByKey.get('path:recycle')?.total ?? 0,
       folderScanCount: countsByKey.get('path:folder')?.total ?? 0,
     };
-  }, [allItems, checkedIds, treeMode]);
+  }, [deferredItems, deferredCheckedIds, treeMode]);
 
   const typeStats = sidebarMetrics.byFamily;
   const unallocatedCount = sidebarMetrics.unallocatedCount;
@@ -294,10 +296,10 @@ export const ExplorerSidebar: React.FC<ExplorerSidebarProps> = React.memo(({
     const map = new Map<string, FolderTreeNode[]>();
     if (treeMode !== 'path') return map;
     for (const part of analysis.partitions) {
-      map.set(part.id, buildFolderTreeForPartition(allItems, part.id));
+      map.set(part.id, buildFolderTreeForPartition(deferredItems, part.id));
     }
     return map;
-  }, [treeMode, analysis.partitions, allItems]);
+  }, [treeMode, analysis.partitions, deferredItems]);
 
   const getCheckState = (node: SelectedTreeNode) => {
     const entry = sidebarMetrics.countsByKey.get(treeNodeKey(node));

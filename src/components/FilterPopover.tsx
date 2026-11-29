@@ -4,7 +4,7 @@ import { FILE_FORMATS, FileFamily } from '../engine/signatures';
 import {
   DeletedFilter,
   GridThumbSize,
-  RecoveryLikelihoodTier,
+  LostPartitionScanMode,
 } from '../engine/explorerTypes';
 
 interface FilterPopoverProps {
@@ -12,23 +12,17 @@ interface FilterPopoverProps {
   paranoid: boolean;
   keepCorrupted: boolean;
   enabledFormats: Set<string>;
-  statusFilter: 'all' | 'ok' | 'truncated';
   deletedFilter: DeletedFilter;
-  likelihoodFilter: 'all' | RecoveryLikelihoodTier;
-  sizeFilter: 'all' | 'small' | 'medium' | 'large';
-  hideDuplicates: boolean;
   unallocatedOnly: boolean;
+  lostScanMode: LostPartitionScanMode;
   gridThumbSize: GridThumbSize;
   onChangeBlockSize: (size: number) => void;
   onChangeParanoid: (val: boolean) => void;
   onChangeKeepCorrupted: (val: boolean) => void;
   onChangeEnabledFormats: (next: Set<string>) => void;
-  onChangeStatusFilter: (val: 'all' | 'ok' | 'truncated') => void;
   onChangeDeletedFilter: (val: DeletedFilter) => void;
-  onChangeLikelihoodFilter: (val: 'all' | RecoveryLikelihoodTier) => void;
-  onChangeSizeFilter: (val: 'all' | 'small' | 'medium' | 'large') => void;
-  onChangeHideDuplicates: (val: boolean) => void;
   onChangeUnallocatedOnly: (val: boolean) => void;
+  onChangeLostScanMode: (mode: LostPartitionScanMode) => void;
   onChangeGridThumbSize: (val: GridThumbSize) => void;
   onApplyAndRescan: () => void;
   onClose: () => void;
@@ -41,23 +35,17 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
   paranoid,
   keepCorrupted,
   enabledFormats,
-  statusFilter,
   deletedFilter,
-  likelihoodFilter,
-  sizeFilter,
-  hideDuplicates,
   unallocatedOnly,
+  lostScanMode,
   gridThumbSize,
   onChangeBlockSize,
   onChangeParanoid,
   onChangeKeepCorrupted,
   onChangeEnabledFormats,
-  onChangeStatusFilter,
   onChangeDeletedFilter,
-  onChangeLikelihoodFilter,
-  onChangeSizeFilter,
-  onChangeHideDuplicates,
   onChangeUnallocatedOnly,
+  onChangeLostScanMode,
   onChangeGridThumbSize,
   onApplyAndRescan,
   onClose,
@@ -92,14 +80,14 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
           <div className="flex items-center gap-2">
             <SlidersHorizontal className="w-4 h-4 text-[#4C8DFF]" />
             <h3 id="filter-modal-title" className="text-sm font-semibold text-slate-100">
-              Filter &amp; Scan Options
+              Scan Engine &amp; Format Options
             </h3>
           </div>
           <button
             type="button"
             onClick={onClose}
             className="text-slate-400 hover:text-slate-100 p-1 rounded"
-            aria-label="Close filters"
+            aria-label="Close scan options"
           >
             <X className="w-4 h-4" />
           </button>
@@ -107,7 +95,6 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
 
         <div className="overflow-y-auto p-5 space-y-5 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-[#181B22] p-4 rounded-md border border-[#2C313E]">
-
             <div>
               <label className="block font-medium text-slate-300 mb-1.5">
                 Sector / Block Alignment
@@ -125,54 +112,15 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
 
             <div>
               <label className="block font-medium text-slate-300 mb-1.5">
-                Visible File Integrity
+                Lost-Partition Search Strategy
               </label>
               <select
-                value={statusFilter}
-                onChange={(e) =>
-                  onChangeStatusFilter(e.target.value as 'all' | 'ok' | 'truncated')
-                }
+                value={lostScanMode}
+                onChange={(e) => onChangeLostScanMode(e.target.value as LostPartitionScanMode)}
                 className="w-full px-3 py-1.5 rounded bg-[#222630] border border-[#343A48] text-slate-100"
               >
-                <option value="all">All Carved Files</option>
-                <option value="ok">Intact Files Only</option>
-                <option value="truncated">Truncated / Repairable Only</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block font-medium text-slate-300 mb-1.5">
-                Recovery Health Tier
-              </label>
-              <select
-                value={likelihoodFilter}
-                onChange={(e) =>
-                  onChangeLikelihoodFilter(e.target.value as 'all' | RecoveryLikelihoodTier)
-                }
-                className="w-full px-3 py-1.5 rounded bg-[#222630] border border-[#343A48] text-slate-100"
-              >
-                <option value="all">All Health Tiers</option>
-                <option value="high">High (85–100%)</option>
-                <option value="medium">Fair (50–84%)</option>
-                <option value="low">Low (&lt; 50%)</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block font-medium text-slate-300 mb-1.5">
-                File Size Range
-              </label>
-              <select
-                value={sizeFilter}
-                onChange={(e) =>
-                  onChangeSizeFilter(e.target.value as 'all' | 'small' | 'medium' | 'large')
-                }
-                className="w-full px-3 py-1.5 rounded bg-[#222630] border border-[#343A48] text-slate-100"
-              >
-                <option value="all">Any File Size</option>
-                <option value="small">Small (&lt; 2 KB)</option>
-                <option value="medium">Medium (2 KB – 100 KB)</option>
-                <option value="large">Large (&gt; 100 KB)</option>
+                <option value="adaptive">Adaptive Sweep + Backup GPT (Default · Fast)</option>
+                <option value="full">Full Sequential Surface Scan (Exhaustive · Slower)</option>
               </select>
             </div>
 
@@ -234,16 +182,6 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
                 className="rounded border-slate-600 bg-[#16181F] accent-[#3A7AFE]"
               />
               Unallocated clusters only (skip active NTFS $Bitmap clusters during Deep Scan)
-            </label>
-
-            <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer sm:col-span-2">
-              <input
-                type="checkbox"
-                checked={hideDuplicates}
-                onChange={(e) => onChangeHideDuplicates(e.target.checked)}
-                className="rounded border-slate-600 bg-[#16181F] accent-[#3A7AFE]"
-              />
-              Hide duplicate files (deduplicate by byte size + CRC32 fingerprint)
             </label>
           </div>
 

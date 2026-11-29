@@ -3523,6 +3523,7 @@ test('Quick Scan defers non-recycle header reads, readDiskRunsBytesFromFdSync re
 
     // Sample NTFS partition starts at LBA 1088 with clusterSize = 4096 and $MFT at LCN 4 (LBA 1120)
     const ntfsOff = 1088 * 512;
+    imgBuf[ntfsOff + 64] = 0xf6; // -10 => 1024-byte MFT records
     const mftBase = ntfsOff + 4 * 4096;
     const writeNtfsRec = (recNum: number, inUse: boolean, name: string, nonRes?: { lcn: number; len: number }) => {
       const rec = Buffer.alloc(1024, 0);

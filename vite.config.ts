@@ -32,8 +32,8 @@ export default defineConfig(({ mode }) => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png'],
               manifest: {
                 id: '/',
-                name: 'TestDisk & PhotoRec Recovery Suite',
-                short_name: 'TestDiskWeb',
+                name: 'Disk & Partition Recovery Explorer',
+                short_name: 'RecoveryExplorer',
                 description:
                   'Offline-capable disk partition analyzer, boot sector inspector, file carver, and binary signature identifier.',
                 theme_color: '#11151C',

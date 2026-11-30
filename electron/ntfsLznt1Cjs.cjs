@@ -1,4 +1,3 @@
-const fs = require('node:fs');
 const { normalizeSectorSize, readAlignedResilientSync } = require('./alignedIoCjs.cjs');
 
 const LZNT1_CHUNK_SIZE = 4096;

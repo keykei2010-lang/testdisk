@@ -37,7 +37,6 @@ const {
   repairPngBufferCjs,
   repairAviBufferCjs,
   extractEmbeddedJpegCjs,
-  stitchFragmentedVideosFromFdCjs,
   stitchFragmentedVideosFromFdAsyncCjs,
 } = require('./mediaRepairCjs.cjs');
 const { repairNonMediaBufferCjs } = require('./documentRepairCjs.cjs');
@@ -160,6 +159,16 @@ function sanitizeWinFilename(rawName) {
     name = `_${name}`;
   }
   return name;
+}
+
+function appendWinFilenameSuffix(filename, suffix = '_repaired', fallbackExt = '') {
+  const clean = sanitizeWinFilename(filename || (fallbackExt ? `repaired.${fallbackExt}` : 'repaired'));
+  const dot = clean.lastIndexOf('.');
+  if (dot > 0) {
+    return `${clean.slice(0, dot)}${suffix}${clean.slice(dot)}`;
+  }
+  const ext = String(fallbackExt || '').replace(/^\./, '').trim();
+  return ext ? `${clean}${suffix}.${ext}` : `${clean}${suffix}`;
 }
 
 function readHeaderSample(filePath, maxBytes = 65536) {
@@ -2376,7 +2385,6 @@ function parseMftRecordBuffer(
   const rec = Buffer.from(work.subarray(0, recSize));
   if (!applyMftUsaFixup(rec, recSize)) return null;
 
-  const firstAttrOffset = rec.readUInt16LE(20);
   const flags = rec.readUInt16LE(22);
   const usedBytes = rec.readUInt32LE(24);
   const recordNumber = rec.readUInt32LE(44);
@@ -2391,7 +2399,6 @@ function parseMftRecordBuffer(
   const inUse = (flags & 0x0001) !== 0;
   const isDirectory = (flags & 0x0002) !== 0;
 
-  let pos = firstAttrOffset;
   let filename = '';
   let nameScore = -1;
   let parentRecord = 5;
@@ -4212,6 +4219,67 @@ function streamExtentToFdSync(srcFd, dstFd, offset, length, sectorSize, copyBuf,
   return { bytesWritten, skippedSectors, skippedBytes };
 }
 
+async function streamExtentToFdAsync(srcFd, dstFd, offset, length, sectorSize, copyBuf, zeroBuf, headChunks) {
+  let remaining = Number.isFinite(Number(length)) ? Math.max(0, Math.floor(Number(length))) : 0;
+  if (remaining <= 0) return { bytesWritten: 0, skippedSectors: 0, skippedBytes: 0 };
+
+  let headCaptured = headChunks.reduce((sum, c) => sum + c.length, 0);
+  let bytesWritten = 0;
+  let skippedSectors = 0;
+  let skippedBytes = 0;
+
+  if (offset < 0) {
+    while (remaining > 0) {
+      const zLen = Math.min(zeroBuf.length, remaining);
+      fs.writeSync(dstFd, zeroBuf, 0, zLen);
+      bytesWritten += zLen;
+      if (headCaptured < 65536) {
+        const take = Math.min(zLen, 65536 - headCaptured);
+        headChunks.push(Buffer.alloc(take));
+        headCaptured += take;
+      }
+      remaining -= zLen;
+      if (remaining > 0) await new Promise((r) => setImmediate(r));
+    }
+    return { bytesWritten, skippedSectors, skippedBytes };
+  }
+
+  const effSector = normalizeSectorSize(sectorSize);
+  let readPos = offset;
+  while (remaining > 0) {
+    const alignedStart = Math.floor(readPos / effSector) * effSector;
+    const headTrim = readPos - alignedStart;
+    const rawNeed = Math.min(copyBuf.length - effSector, remaining);
+    const alignedRead = Math.ceil((headTrim + rawNeed) / effSector) * effSector;
+    const readRes = readAlignedResilientSync(
+      srcFd,
+      copyBuf,
+      0,
+      Math.min(copyBuf.length, alignedRead),
+      alignedStart,
+      effSector,
+    );
+    const n = readRes.bytesRead;
+    skippedSectors += readRes.skippedSectors;
+    skippedBytes += readRes.skippedBytes;
+    if (n <= headTrim) break;
+    const validLen = Math.min(remaining, n - headTrim);
+    if (validLen <= 0) break;
+    fs.writeSync(dstFd, copyBuf, headTrim, validLen);
+    bytesWritten += validLen;
+    if (headCaptured < 65536) {
+      const take = Math.min(validLen, 65536 - headCaptured);
+      headChunks.push(Buffer.from(copyBuf.subarray(headTrim, headTrim + take)));
+      headCaptured += take;
+    }
+    readPos += validLen;
+    remaining -= validLen;
+    if (remaining > 0) await new Promise((r) => setImmediate(r));
+  }
+
+  return { bytesWritten, skippedSectors, skippedBytes };
+}
+
 function readFat32BitmapOnly(fd, fat32Parts, limitBytes, sectorSizeHint = 0) {
   const result = [];
   const warnings = [];
@@ -4581,7 +4649,12 @@ if (app && typeof app.whenReady === 'function') {
             0,
           );
           const declaredSize = Number(params.size || 0);
-          if (declaredSize > 0 && expectedTotal < declaredSize) {
+          const hasCompressedRuns =
+            Boolean(params.ntfsCompressed) &&
+            Array.isArray(params.compressedRuns) &&
+            params.compressedRuns.length > 0 &&
+            Number(params.clusterBytes) > 0;
+          if (!hasCompressedRuns && declaredSize > 0 && expectedTotal < declaredSize) {
             fs.closeSync(srcFd);
             return {
               ok: false,
@@ -4594,27 +4667,59 @@ if (app && typeof app.whenReady === 'function') {
           const copyChunk = Buffer.allocUnsafe(4 * 1024 * 1024);
           const zeroChunk = Buffer.alloc(1024 * 1024);
           let totalCopied = 0;
+          let decompressedCompressedInput = false;
           try {
-            const dummyHead = [];
-            for (const run of rawRanges) {
-              const extRes = streamExtentToFdSync(
-                srcFd,
-                dstFd,
-                Number(run?.offset ?? -1),
-                Number(run?.length ?? 0),
+            if (hasCompressedRuns) {
+              const limitBytes = fs.fstatSync(srcFd).size || Number.MAX_SAFE_INTEGER;
+              const maxOut = declaredSize > 0 ? declaredSize : Math.max(expectedTotal, 64 * 1024 * 1024);
+              const decRes = readOrDecompressNtfsCompressedRunsSync({
+                fd: srcFd,
+                runs: params.compressedRuns,
+                volStart: Number(params.volStart) || 0,
+                clusterBytes: Number(params.clusterBytes) || 4096,
+                compressionUnitClusters: Number(params.compressionUnitClusters) || 16,
+                fileSize: maxOut,
+                maxBytes: maxOut,
                 sectorSize,
-                copyChunk,
-                zeroChunk,
-                dummyHead,
-              );
-              totalCopied += extRes.bytesWritten;
-              if (dummyHead.length > 1) dummyHead.length = 1;
+                limitBytes,
+                onChunk: (chunk) => {
+                  fs.writeSync(dstFd, chunk);
+                  totalCopied += chunk.length;
+                },
+              });
+              if (decRes.ok && totalCopied > 0) {
+                decompressedCompressedInput = true;
+              } else {
+                totalCopied = 0;
+                try {
+                  fs.ftruncateSync(dstFd, 0);
+                } catch {
+                  // ignore
+                }
+              }
+            }
+            if (!decompressedCompressedInput) {
+              const dummyHead = [];
+              for (const run of rawRanges) {
+                const extRes = await streamExtentToFdAsync(
+                  srcFd,
+                  dstFd,
+                  Number(run?.offset ?? -1),
+                  Number(run?.length ?? 0),
+                  sectorSize,
+                  copyChunk,
+                  zeroChunk,
+                  dummyHead,
+                );
+                totalCopied += extRes.bytesWritten;
+                if (dummyHead.length > 1) dummyHead.length = 1;
+              }
             }
           } finally {
             fs.closeSync(srcFd);
             fs.closeSync(dstFd);
           }
-          if (expectedTotal > 0 && totalCopied < expectedTotal) {
+          if (!decompressedCompressedInput && expectedTotal > 0 && totalCopied < expectedTotal) {
             return {
               ok: false,
               tier: 'none',
@@ -4788,7 +4893,7 @@ if (app && typeof app.whenReady === 'function') {
         );
         let outputPath;
         if (shouldSaveDialog) {
-          const cleanName = sanitizeWinFilename(params.filename || `repaired.${ext}`).replace(/(\.[^.]+)?$/, `_repaired.${ext}`);
+          const cleanName = appendWinFilenameSuffix(params.filename || `repaired.${ext}`, '_repaired', ext);
           const res = await dialog.showSaveDialog({
             title: 'Save Repaired Media File',
             defaultPath: cleanName,
@@ -4980,6 +5085,11 @@ if (app && typeof app.whenReady === 'function') {
         sectorSize = 512,
         tskInode,
         tskOffset = 0,
+        ntfsCompressed = false,
+        compressedRuns,
+        volStart = 0,
+        clusterBytes = 4096,
+        compressionUnitClusters = 16,
       } = params;
       if (typeof devicePath !== 'string' || !devicePath.trim()) {
         return { headerSample: new Uint8Array(0), discoveryCrc32: undefined };
@@ -4995,6 +5105,42 @@ if (app && typeof app.whenReady === 'function') {
             headerSample: new Uint8Array(head.buffer, head.byteOffset, head.byteLength),
             discoveryCrc32: crc,
           };
+        }
+        if (
+          ntfsCompressed &&
+          Array.isArray(compressedRuns) &&
+          compressedRuns.length > 0 &&
+          Number(clusterBytes) > 0
+        ) {
+          let syncFd;
+          try {
+            syncFd = fs.openSync(devicePath, 'r');
+            const limitBytes = fs.fstatSync(syncFd).size || Number.MAX_SAFE_INTEGER;
+            const dec = readOrDecompressNtfsCompressedRunsSync({
+              fd: syncFd,
+              runs: compressedRuns,
+              volStart: Number(volStart) || 0,
+              clusterBytes: Number(clusterBytes) || 4096,
+              compressionUnitClusters: Number(compressionUnitClusters) || 16,
+              fileSize: Number(size) > 0 ? Number(size) : targetLen,
+              maxBytes: targetLen,
+              sectorSize: Number(sectorSize) || 512,
+              limitBytes,
+            });
+            if (dec.ok && dec.buffer.length > 0) {
+              const crc = computeCrc32Cjs(dec.buffer, dec.buffer.length);
+              return {
+                headerSample: new Uint8Array(dec.buffer.buffer, dec.buffer.byteOffset, dec.buffer.byteLength),
+                discoveryCrc32: crc,
+              };
+            }
+          } catch {
+            // Fall through to raw async read
+          } finally {
+            if (syncFd !== undefined) {
+              try { fs.closeSync(syncFd); } catch { /* ignore */ }
+            }
+          }
         }
         const fh = await fs.promises.open(devicePath, 'r');
         try {
@@ -5521,6 +5667,9 @@ if (app && typeof app.whenReady === 'function') {
 
     ipcMain.handle('win:save-text-report', async (_event, params = {}) => {
       const { defaultName, title, filters, content, scannedDevicePath, allowUnverifiedDestination } = params;
+      if (typeof content !== 'string') {
+        return { canceled: false, error: 'Report content must be a text string.' };
+      }
       const res = await dialog.showSaveDialog({
         title: title || 'Save Forensic Report',
         defaultPath: defaultName,
@@ -5535,8 +5684,39 @@ if (app && typeof app.whenReady === 'function') {
       if (guard.blocked) {
         return { canceled: false, error: guard.reason, unverifiedDestination: Boolean(guard.unverified) };
       }
-      fs.writeFileSync(res.filePath, content, 'utf8');
-      return { canceled: false, filePath: res.filePath };
+      try {
+        fs.writeFileSync(res.filePath, content, 'utf8');
+        return { canceled: false, filePath: res.filePath };
+      } catch (err) {
+        return { canceled: false, error: err?.message || 'Failed to save report file.' };
+      }
+    });
+
+    ipcMain.handle('win:save-binary-file', async (_event, params = {}) => {
+      const { defaultName, title, filters, bytes, sourcePaths, allowUnverifiedDestination } = params;
+      if (!bytes || typeof bytes.length !== 'number') {
+        return { ok: false, canceled: false, error: 'No binary payload provided.' };
+      }
+      const res = await dialog.showSaveDialog({
+        title: title || 'Save File',
+        defaultPath: defaultName,
+        filters: filters || [{ name: 'All Files', extensions: ['*'] }],
+      });
+      if (res.canceled || !res.filePath) return { ok: true, canceled: true };
+      const guard = await checkSameSourcePaths({
+        targetPath: res.filePath,
+        sourcePaths: Array.isArray(sourcePaths) ? sourcePaths : [],
+        allowUnverifiedDestination: Boolean(allowUnverifiedDestination),
+      });
+      if (guard.blocked) {
+        return { ok: false, canceled: false, error: guard.reason, unverifiedDestination: Boolean(guard.unverified) };
+      }
+      try {
+        fs.writeFileSync(res.filePath, Buffer.from(bytes));
+        return { ok: true, canceled: false, filePath: res.filePath };
+      } catch (err) {
+        return { ok: false, canceled: false, error: err?.message || 'Failed to save file.' };
+      }
     });
 
     createWindow();
@@ -6676,12 +6856,21 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
       if (!decompressedLznt1 && !copiedViaLiveOs) {
         if (hasRuns) {
           for (const run of item.runs) {
-            const r = streamExtentToFdSync(srcFd, dstFd, run.offset, run.length, sectorSize, copyBuf, zeroBuf, headChunks);
+            const r = await streamExtentToFdAsync(
+              srcFd,
+              dstFd,
+              run.offset,
+              run.length,
+              sectorSize,
+              copyBuf,
+              zeroBuf,
+              headChunks,
+            );
             totalWritten += r.bytesWritten;
             badSectors += r.skippedSectors;
           }
         } else {
-          const r = streamExtentToFdSync(
+          const r = await streamExtentToFdAsync(
             srcFd,
             dstFd,
             item.offset || 0,
@@ -6921,6 +7110,7 @@ module.exports = {
   sortWindowsDrivesCjs,
   sanitizeDriveLettersListCjs,
   streamExtentToFdSync,
+  streamExtentToFdAsync,
   recoverFilesImpl,
   DEFAULT_MAX_MFT_RECORDS,
   DEFAULT_MAX_HUNT_RECORDS,

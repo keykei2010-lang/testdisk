@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dev-dist/
+release/
+electron/bin/*
+!electron/bin/.gitkeep
+!electron/bin/README.md
+.env
+*.local

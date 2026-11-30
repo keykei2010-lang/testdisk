@@ -316,12 +316,23 @@ function scanExfatPartition(
     return (disk[off] | (disk[off + 1] << 8) | (disk[off + 2] << 16) | (disk[off + 3] << 24)) >>> 0;
   };
 
-  // Look for Allocation Bitmap (type 0x81) in root directory first
+  // Look for Allocation Bitmap (type 0x81) across the root directory cluster chain
   let bitmap: Uint8Array | null = null;
-  const rootBuf = readCluster(rootCluster);
-  if (rootBuf) {
+  let bmCur = rootCluster;
+  let bmGuard = 0;
+  const bmSeen = new Set<number>();
+  while (bmCur >= 2 && bmCur < 0xfffffff0 && !bmSeen.has(bmCur) && bmGuard < 128 && !bitmap) {
+    bmSeen.add(bmCur);
+    const rootBuf = readCluster(bmCur);
+    if (!rootBuf) break;
+    let reachedEod = false;
     for (let off = 0; off + 32 <= rootBuf.length; off += 32) {
-      if (rootBuf[off] === 0x81) {
+      const et = rootBuf[off];
+      if (et === 0x00) {
+        reachedEod = true;
+        break;
+      }
+      if (et === 0x81) {
         const edv = new DataView(rootBuf.buffer, rootBuf.byteOffset + off, 32);
         const bmCluster = edv.getUint32(20, true);
         const bmLen = Math.min(edv.getUint32(24, true), 4 * 1024 * 1024);
@@ -332,6 +343,11 @@ function scanExfatPartition(
         break;
       }
     }
+    if (reachedEod || bitmap) break;
+    const nextBm = readFat(bmCur);
+    if (nextBm < 2 || nextBm >= 0xfffffff8) break;
+    bmCur = nextBm;
+    bmGuard++;
   }
 
   const isClusterAllocated = (cluster: number): boolean => {
@@ -344,157 +360,191 @@ function scanExfatPartition(
 
   const results: FsDeletedRecord[] = [];
   const visited = new Set<number>();
-  const queue: { cluster: number; prefix: string; depth: number; parentDeleted: boolean }[] = [
-    { cluster: rootCluster, prefix: '', depth: 0, parentDeleted: false },
-  ];
+  const queue: {
+    cluster: number;
+    prefix: string;
+    depth: number;
+    parentDeleted: boolean;
+    noFatChain?: boolean;
+    dirSize?: number;
+  }[] = [{ cluster: rootCluster, prefix: '', depth: 0, parentDeleted: false }];
 
   while (queue.length > 0 && visited.size < 1024) {
-    const { cluster: startCluster, prefix, depth, parentDeleted } = queue.shift()!;
+    const { cluster: startCluster, prefix, depth, parentDeleted, noFatChain: dirNoFatChain, dirSize } = queue.shift()!;
+    const chainSlices: Uint8Array[] = [];
     let cur = startCluster;
     let guard = 0;
 
-    while (cur >= 2 && cur < 0xfffffff0 && !visited.has(cur) && guard < 128) {
-      visited.add(cur);
-      const buf = readCluster(cur);
-      if (!buf) break;
+    if (dirNoFatChain && dirSize && dirSize > clusterBytes && readFat(startCluster) === 0) {
+      const dirClusterCount = Math.min(128, Math.ceil(dirSize / clusterBytes));
+      for (let ci = 0; ci < dirClusterCount; ci++) {
+        const c = startCluster + ci;
+        if (visited.has(c)) break;
+        visited.add(c);
+        const cb = readCluster(c);
+        if (!cb) break;
+        chainSlices.push(cb);
+      }
+    } else {
+      while (cur >= 2 && cur < 0xfffffff0 && !visited.has(cur) && guard < 128) {
+        visited.add(cur);
+        const cb = readCluster(cur);
+        if (!cb) break;
+        chainSlices.push(cb);
+        const nextCluster = readFat(cur);
+        if (nextCluster < 2 || nextCluster >= 0xfffffff8) break;
+        cur = nextCluster;
+        guard++;
+      }
+    }
 
-      for (let off = 0; off + 32 <= buf.length; ) {
-        const entryType = buf[off];
-        if (entryType === 0x00) break;
+    if (chainSlices.length === 0) continue;
+    let buf: Uint8Array;
+    if (chainSlices.length === 1) {
+      buf = chainSlices[0];
+    } else {
+      const totalDirLen = chainSlices.reduce((sum, s) => sum + s.length, 0);
+      buf = new Uint8Array(totalDirLen);
+      let copyOff = 0;
+      for (const s of chainSlices) {
+        buf.set(s, copyOff);
+        copyOff += s.length;
+      }
+    }
 
-        // File Directory Entry: 0x85 (in-use) or 0x05 (deleted)
-        if (entryType !== 0x85 && entryType !== 0x05) {
-          off += 32;
-          continue;
-        }
+    for (let off = 0; off + 32 <= buf.length; ) {
+      const entryType = buf[off];
+      if (entryType === 0x00) break;
 
-        const isDeleted = entryType === 0x05 || parentDeleted;
-        const secondaryCount = buf[off + 1];
-        if (secondaryCount < 2 || off + (1 + secondaryCount) * 32 > buf.length) {
-          off += 32;
-          continue;
-        }
-
-        const fdv = new DataView(buf.buffer, buf.byteOffset + off, 32);
-        const fileAttrs = fdv.getUint16(4, true);
-        const modTime = fdv.getUint16(12, true);
-        const modDate = fdv.getUint16(14, true);
-        const modifiedAtMs = dosDateTimeToMs(modDate, modTime);
-        const isDir = (fileAttrs & 0x10) !== 0;
-
-        // Stream Extension: 0xC0 (in-use) or 0x40 (deleted)
-        const streamOff = off + 32;
-        const streamType = buf[streamOff];
-        if (streamType !== 0xc0 && streamType !== 0x40) {
-          off += 32;
-          continue;
-        }
-        const sdv = new DataView(buf.buffer, buf.byteOffset + streamOff, 32);
-        const genFlags = buf[streamOff + 1];
-        const noFatChain = (genFlags & 0x02) !== 0;
-        const nameLen = buf[streamOff + 3];
-        const firstCluster = sdv.getUint32(20, true);
-        const dataLenLo = sdv.getUint32(24, true);
-        const dataLenHi = sdv.getUint32(28, true);
-        const dataLength = dataLenHi * 4294967296 + dataLenLo;
-
-        // Collect File Name entries: 0xC1 / 0x41
-        let fullName = '';
-        for (let s = 2; s <= secondaryCount; s++) {
-          const nOff = off + s * 32;
-          if (buf[nOff] !== 0xc1 && buf[nOff] !== 0x41) break;
-          for (let j = 2; j + 1 < 32 && fullName.length < nameLen; j += 2) {
-            const code = buf[nOff + j] | (buf[nOff + j + 1] << 8);
-            if (code === 0) break;
-            fullName += String.fromCharCode(code);
-          }
-        }
-
-        off += (1 + secondaryCount) * 32;
-        if (!fullName) continue;
-        const fullPath = `${prefix}\\${fullName}`;
-
-        if (isDir) {
-          if (firstCluster >= 2 && depth < 8 && !visited.has(firstCluster)) {
-            queue.push({
-              cluster: firstCluster,
-              prefix: fullPath,
-              depth: depth + 1,
-              parentDeleted: isDeleted,
-            });
-          }
-          continue;
-        }
-
-        if ((!includeExisting && !isDeleted) || dataLength === 0 || firstCluster < 2) continue;
-
-        const needed = Math.max(1, Math.ceil(dataLength / clusterBytes));
-        const extents: { offset: number; length: number }[] = [];
-        let overwritten = false;
-        let rem = dataLength;
-
-        if (noFatChain || readFat(firstCluster) === 0) {
-          for (let ci = 0; ci < needed && rem > 0; ci++) {
-            const c = firstCluster + ci;
-            const byteOff = heapStart + (c - 2) * clusterBytes;
-            const take = Math.min(rem, clusterBytes);
-            if (byteOff < volStart || byteOff >= disk.length || take <= 0) break;
-            if (isDeleted && bitmap && isClusterAllocated(c)) overwritten = true;
-            if (byteOff + take <= disk.length) {
-              extents.push({ offset: byteOff, length: take });
-            }
-            rem -= take;
-          }
-        } else {
-          let c = firstCluster;
-          const seen = new Set<number>();
-          while (c >= 2 && c < 0xfffffff0 && rem > 0 && !seen.has(c) && extents.length < 4096) {
-            seen.add(c);
-            if (isDeleted && bitmap && isClusterAllocated(c)) overwritten = true;
-            const byteOff = heapStart + (c - 2) * clusterBytes;
-            const take = Math.min(rem, clusterBytes);
-            if (byteOff + take <= disk.length) {
-              extents.push({ offset: byteOff, length: take });
-            }
-            rem -= take;
-            const next = readFat(c);
-            if (next === 0 || next >= 0xfffffff8) break;
-            c = next;
-          }
-        }
-
-        if (extents.length === 0) continue;
-        const outSize = Math.min(dataLength, 32 * 1024 * 1024);
-        const out = new Uint8Array(outSize);
-        let w = 0;
-        for (const ext of extents) {
-          if (w >= out.length) break;
-          const len = Math.min(ext.length, out.length - w);
-          out.set(disk.subarray(ext.offset, ext.offset + len), w);
-          w += len;
-        }
-
-        results.push({
-          id: `exfat-${volStart}-${cur}-${off}`,
-          fsType: 'exFAT',
-          filename: fullName,
-          reconstructedPath: fullPath,
-          fileSize: dataLength,
-          modifiedAtMs,
-          extents,
-          partitionId: part.id,
-          partitionName: `exFAT (${part.name})`,
-          isDeleted,
-          bitmapChecked: bitmap !== null,
-          overwritten,
-          reconstructedBytes: out,
-        });
+      // File Directory Entry: 0x85 (in-use) or 0x05 (deleted)
+      if (entryType !== 0x85 && entryType !== 0x05) {
+        off += 32;
+        continue;
       }
 
-      const nextCluster = readFat(cur);
-      if (nextCluster < 2 || nextCluster >= 0xfffffff8) break;
-      cur = nextCluster;
-      guard++;
+      const isDeleted = entryType === 0x05 || parentDeleted;
+      const secondaryCount = buf[off + 1];
+      if (secondaryCount < 2 || off + (1 + secondaryCount) * 32 > buf.length) {
+        off += 32;
+        continue;
+      }
+
+      const fdv = new DataView(buf.buffer, buf.byteOffset + off, 32);
+      const fileAttrs = fdv.getUint16(4, true);
+      const modTime = fdv.getUint16(12, true);
+      const modDate = fdv.getUint16(14, true);
+      const modifiedAtMs = dosDateTimeToMs(modDate, modTime);
+      const isDir = (fileAttrs & 0x10) !== 0;
+
+      // Stream Extension: 0xC0 (in-use) or 0x40 (deleted)
+      const streamOff = off + 32;
+      const streamType = buf[streamOff];
+      if (streamType !== 0xc0 && streamType !== 0x40) {
+        off += 32;
+        continue;
+      }
+      const sdv = new DataView(buf.buffer, buf.byteOffset + streamOff, 32);
+      const genFlags = buf[streamOff + 1];
+      const noFatChain = (genFlags & 0x02) !== 0;
+      const nameLen = buf[streamOff + 3];
+      const firstCluster = sdv.getUint32(20, true);
+      const dataLenLo = sdv.getUint32(24, true);
+      const dataLenHi = sdv.getUint32(28, true);
+      const dataLength = dataLenHi * 4294967296 + dataLenLo;
+
+      // Collect File Name entries: 0xC1 / 0x41
+      let fullName = '';
+      for (let s = 2; s <= secondaryCount; s++) {
+        const nOff = off + s * 32;
+        if (buf[nOff] !== 0xc1 && buf[nOff] !== 0x41) break;
+        for (let j = 2; j + 1 < 32 && fullName.length < nameLen; j += 2) {
+          const code = buf[nOff + j] | (buf[nOff + j + 1] << 8);
+          if (code === 0) break;
+          fullName += String.fromCharCode(code);
+        }
+      }
+
+      off += (1 + secondaryCount) * 32;
+      if (!fullName) continue;
+      const fullPath = `${prefix}\\${fullName}`;
+
+      if (isDir) {
+        if (firstCluster >= 2 && depth < 8 && !visited.has(firstCluster)) {
+          queue.push({
+            cluster: firstCluster,
+            prefix: fullPath,
+            depth: depth + 1,
+            parentDeleted: isDeleted,
+            noFatChain,
+            dirSize: dataLength,
+          });
+        }
+        continue;
+      }
+
+      if ((!includeExisting && !isDeleted) || dataLength === 0 || firstCluster < 2) continue;
+
+      const needed = Math.max(1, Math.ceil(dataLength / clusterBytes));
+      const extents: { offset: number; length: number }[] = [];
+      let overwritten = false;
+      let rem = dataLength;
+
+      if (noFatChain || readFat(firstCluster) === 0) {
+        for (let ci = 0; ci < needed && rem > 0; ci++) {
+          const c = firstCluster + ci;
+          const byteOff = heapStart + (c - 2) * clusterBytes;
+          const take = Math.min(rem, clusterBytes);
+          if (byteOff < volStart || byteOff >= disk.length || take <= 0) break;
+          if (isDeleted && bitmap && isClusterAllocated(c)) overwritten = true;
+          if (byteOff + take <= disk.length) {
+            extents.push({ offset: byteOff, length: take });
+          }
+          rem -= take;
+        }
+      } else {
+        let c = firstCluster;
+        const seen = new Set<number>();
+        while (c >= 2 && c < 0xfffffff0 && rem > 0 && !seen.has(c) && extents.length < 4096) {
+          seen.add(c);
+          if (isDeleted && bitmap && isClusterAllocated(c)) overwritten = true;
+          const byteOff = heapStart + (c - 2) * clusterBytes;
+          const take = Math.min(rem, clusterBytes);
+          if (byteOff + take <= disk.length) {
+            extents.push({ offset: byteOff, length: take });
+          }
+          rem -= take;
+          const next = readFat(c);
+          if (next === 0 || next >= 0xfffffff8) break;
+          c = next;
+        }
+      }
+
+      if (extents.length === 0) continue;
+      const outSize = Math.min(dataLength, 32 * 1024 * 1024);
+      const out = new Uint8Array(outSize);
+      let w = 0;
+      for (const ext of extents) {
+        if (w >= out.length) break;
+        const len = Math.min(ext.length, out.length - w);
+        out.set(disk.subarray(ext.offset, ext.offset + len), w);
+        w += len;
+      }
+
+      results.push({
+        id: `exfat-${volStart}-${startCluster}-${off}`,
+        fsType: 'exFAT',
+        filename: fullName,
+        reconstructedPath: fullPath,
+        fileSize: dataLength,
+        modifiedAtMs,
+        extents,
+        partitionId: part.id,
+        partitionName: `exFAT (${part.name})`,
+        isDeleted,
+        bitmapChecked: bitmap !== null,
+        overwritten,
+        reconstructedBytes: out,
+      });
     }
   }
 

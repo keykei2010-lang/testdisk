@@ -517,6 +517,48 @@ export function resolvePreferredExtension(filename: string, detectedExt?: string
   return `${stem}.${cleanDetected}`;
 }
 
+/**
+ * Safely appends a suffix (e.g. `_repaired`) before the trailing file extension while avoiding
+ * path prefixes, colon drive tokens, and missing extension regressions.
+ */
+export function appendFilenameSuffix(
+  filename: string,
+  suffix = '_repaired',
+  fallbackExt?: string,
+): string {
+  const normalizedName = String(filename || '')
+    .split(/[\\/]/)
+    .filter(Boolean)
+    .pop() || 'file';
+  const cleanFallback = String(fallbackExt || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\./, '');
+  const safeBase = normalizedName.replace(/[:*?"<>|]/g, '_');
+  const lastDot = safeBase.lastIndexOf('.');
+  if (lastDot > 0 && lastDot < safeBase.length - 1) {
+    return `${safeBase.slice(0, lastDot)}${suffix}${safeBase.slice(lastDot)}`;
+  }
+  const cleanStem = safeBase.replace(/\.+$/, '') || 'file';
+  return cleanFallback ? `${cleanStem}${suffix}.${cleanFallback}` : `${cleanStem}${suffix}`;
+}
+
+/**
+ * Extracts Windows drive letters from all parenthesized groups in a drive label
+ * (e.g. "WD Elements (USB) (E:, F:)" -> ["E", "F"]).
+ */
+export function extractDriveLettersFromDiskLabel(diskLabel: string): string[] {
+  const letters = new Set<string>();
+  const text = String(diskLabel || '');
+  for (const groupMatch of text.matchAll(/\(([^)]+)\)/g)) {
+    const inner = groupMatch[1];
+    for (const m of inner.matchAll(/(?:^|[\s,;])([A-Za-z]):(?=[\s,;\\]|$)/g)) {
+      letters.add(m[1].toUpperCase());
+    }
+  }
+  return Array.from(letters);
+}
+
 function escapeCsvCell(raw: string | number | boolean | undefined | null): string {
   const s = raw === undefined || raw === null ? '' : String(raw);
   if (/[",\r\n]/.test(s)) {

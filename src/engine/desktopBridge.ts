@@ -185,6 +185,11 @@ export interface RepairMediaFileParams {
   offset?: number;
   size?: number;
   runs?: { offset: number; length: number }[];
+  compressedRuns?: { lcn: number; clusterCount: number }[];
+  compressionUnitClusters?: number;
+  volStart?: number;
+  clusterBytes?: number;
+  ntfsCompressed?: boolean;
   tskInode?: string;
   tskOffset?: number;
   sectorSize?: number;
@@ -234,12 +239,19 @@ export interface DesktopBridge {
     compressedRuns?: { lcn: number; clusterCount: number }[],
     volStart?: number,
     clusterBytes?: number,
+    compressionUnitClusters?: number,
+    fileSize?: number,
   ) => Promise<Uint8Array>;
   hydrateEntrySample?: (params: {
     devicePath: string;
     offset?: number;
     size?: number;
     runs?: { offset: number; length: number }[];
+    ntfsCompressed?: boolean;
+    compressedRuns?: { lcn: number; clusterCount: number }[];
+    compressionUnitClusters?: number;
+    volStart?: number;
+    clusterBytes?: number;
     sectorSize?: number;
     tskInode?: string;
     tskOffset?: number;
@@ -324,6 +336,20 @@ export interface DesktopBridge {
     scannedDevicePath?: string;
     allowUnverifiedDestination?: boolean;
   }) => Promise<{
+    canceled: boolean;
+    filePath?: string;
+    unverifiedDestination?: boolean;
+    error?: string;
+  }>;
+  saveBinaryFile?: (params: {
+    defaultName: string;
+    title?: string;
+    filters?: { name: string; extensions: string[] }[];
+    bytes: Uint8Array;
+    sourcePaths?: string[];
+    allowUnverifiedDestination?: boolean;
+  }) => Promise<{
+    ok?: boolean;
     canceled: boolean;
     filePath?: string;
     unverifiedDestination?: boolean;

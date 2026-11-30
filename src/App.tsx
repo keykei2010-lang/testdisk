@@ -70,6 +70,7 @@ import {
   treeNodeKey,
 } from './engine/explorerTypes';
 import {
+  appendFilenameSuffix,
   buildCsvReport,
   computeContentFingerprint,
   computeRecoveryLikelihood,
@@ -206,6 +207,8 @@ const FileThumbnail: React.FC<ThumbnailProps> = ({ item, size = 'sm' }) => {
       compressedRuns: ref.compressedRuns,
       volStart: ref.volStart,
       clusterBytes: ref.clusterBytes,
+      compressionUnitClusters: ref.compressionUnitClusters,
+      fileSize: item.size,
     };
     const cached = peekPreviewCache(query);
     if (cached && cached.byteLength > 0) {
@@ -427,6 +430,7 @@ export const App: React.FC = () => {
   const [skippedBadBytes, setSkippedBadBytes] = useState<number>(0);
   const [nativeDiskTotalBytes, setNativeDiskTotalBytes] = useState<number>(0);
   const [extraLostPartitions, setExtraLostPartitions] = useState<PartitionEntry[]>([]);
+  const [restoredMbrLbas, setRestoredMbrLbas] = useState<Set<number>>(() => new Set());
   const [sessionReadOnly, setSessionReadOnly] = useState<boolean>(false);
   const isPausedRef = useRef<boolean>(false);
   const activeNativeScanIdRef = useRef<string | null>(null);
@@ -524,7 +528,7 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const analysis = useMemo(() => {
+  const scanAnalysis = useMemo(() => {
     const base = analyzeDiskImage(diskName, diskBytes, { lostScanMode });
     const effectiveDiskSize =
       (useNativeScan || (sessionReadOnly && nativeDiskTotalBytes > 0)) &&
@@ -554,6 +558,20 @@ export const App: React.FC = () => {
     };
   }, [diskName, diskBytes, lostScanMode, extraLostPartitions, useNativeScan, sessionReadOnly, nativeDiskTotalBytes]);
 
+  const analysis = useMemo(() => {
+    if (restoredMbrLbas.size === 0) return scanAnalysis;
+    const patchedPartitions = scanAnalysis.partitions.map((p) => {
+      if (p.status !== 'Deleted / Lost' || !restoredMbrLbas.has(p.startLba)) return p;
+      const fsName = p.detectedFs?.filesystem ?? 'Recovered';
+      return {
+        ...p,
+        status: 'Primary' as const,
+        name: p.detectedFs?.label ? p.detectedFs.label : `Restored ${fsName}`,
+      };
+    });
+    return { ...scanAnalysis, partitions: patchedPartitions };
+  }, [scanAnalysis, restoredMbrLbas]);
+
   const canRestoreMbr =
     analysis.arch !== 'EFI GPT' &&
     diskBytes.length > 0 &&
@@ -576,6 +594,23 @@ export const App: React.FC = () => {
   const bitlockerPartitions = useMemo(
     () => analysis.partitions.filter((p) => p.detectedFs?.encrypted === 'BitLocker'),
     [analysis.partitions],
+  );
+
+  const mapScanOffsetToPartition = useCallback(
+    (offset: number): { partitionId: string; partitionName: string } => {
+      const lba = Math.floor(offset / scanAnalysis.sectorSize);
+      const hit = scanAnalysis.partitions.find((p) => lba >= p.startLba && lba <= p.endLba);
+      if (hit) {
+        const fs = hit.detectedFs?.filesystem ?? hit.typeName;
+        const label =
+          hit.status === 'Deleted / Lost'
+            ? `Lost Partition (${fs})`
+            : `${fs} (${hit.name})`;
+        return { partitionId: hit.id, partitionName: label };
+      }
+      return { partitionId: 'unallocated', partitionName: 'Reconstructed' };
+    },
+    [scanAnalysis.partitions, scanAnalysis.sectorSize],
   );
 
   const mapOffsetToPartition = useCallback(
@@ -611,15 +646,15 @@ export const App: React.FC = () => {
     isPausedRef.current = false;
 
     const scopedPartition = scanPartitionScope
-      ? analysis.partitions.find((p) => p.id === scanPartitionScope)
+      ? scanAnalysis.partitions.find((p) => p.id === scanPartitionScope)
       : null;
     const startByte = scopedPartition ? scopedPartition.startOffset : 0;
     const endByte = scopedPartition
-      ? Math.min(diskBytes.length, (scopedPartition.endLba + 1) * analysis.sectorSize)
+      ? Math.min(diskBytes.length, (scopedPartition.endLba + 1) * scanAnalysis.sectorSize)
       : diskBytes.length;
 
     const mapCarved = (c: CarvedFile): ExplorerFileItem => {
-      const origin = mapOffsetToPartition(c.offset);
+      const origin = mapScanOffsetToPartition(c.offset);
       const assessment = computeRecoveryLikelihood({
         status: c.status,
         size: c.size,
@@ -673,7 +708,7 @@ export const App: React.FC = () => {
       setCompletedQuickOnly(false);
 
       // Stage 1: Fast Filesystem Metadata (NTFS $MFT + FAT32 + exFAT deleted + active records)
-      const rawMftRecords = scanNtfsMftRecordsInBuffer(diskBytes, analysis.partitions, {
+      const rawMftRecords = scanNtfsMftRecordsInBuffer(diskBytes, scanAnalysis.partitions, {
         includeExisting: true,
       }).filter((m) => !scopedPartition || m.partitionId === scopedPartition.id);
       const mftMapped: ExplorerFileItem[] = rawMftRecords.map((m) => {
@@ -727,7 +762,7 @@ export const App: React.FC = () => {
           partitionName: m.partitionName,
           originalPath: m.reconstructedPath,
           offset: m.extents[0]?.offset ?? m.mftOffset,
-          sector: Math.floor((m.extents[0]?.offset ?? m.mftOffset) / analysis.sectorSize),
+          sector: Math.floor((m.extents[0]?.offset ?? m.mftOffset) / scanAnalysis.sectorSize),
           matchedOffset: res?.matchedOffset ?? 0,
           matchedLength: res?.matchedLength ?? 0,
           metadata: {
@@ -754,7 +789,7 @@ export const App: React.FC = () => {
         };
       });
 
-      const rawFatExfat = scanFatAndExfatDeletedInBuffer(diskBytes, analysis.partitions, {
+      const rawFatExfat = scanFatAndExfatDeletedInBuffer(diskBytes, scanAnalysis.partitions, {
         includeExisting: true,
       }).filter((f) => !scopedPartition || f.partitionId === scopedPartition.id);
       const fatExfatMapped: ExplorerFileItem[] = rawFatExfat.map((f) => {
@@ -799,7 +834,7 @@ export const App: React.FC = () => {
           partitionName: f.partitionName,
           originalPath: f.reconstructedPath,
           offset: f.extents[0]?.offset ?? 0,
-          sector: Math.floor((f.extents[0]?.offset ?? 0) / analysis.sectorSize),
+          sector: Math.floor((f.extents[0]?.offset ?? 0) / scanAnalysis.sectorSize),
           matchedOffset: res?.matchedOffset ?? 0,
           matchedLength: res?.matchedLength ?? 0,
           metadata: {
@@ -852,7 +887,7 @@ export const App: React.FC = () => {
       const stage1Offsets = new Set(stage1Items.map((i) => i.offset).filter((o) => o > 0));
       const stage1Bytes = stage1Items.reduce((s, x) => s + x.size, 0);
       const allocatedChecker = unallocatedOnly
-        ? extractNtfsAllocatedChecker(diskBytes, analysis.partitions)
+        ? extractNtfsAllocatedChecker(diskBytes, scanAnalysis.partitions)
         : undefined;
 
       const results = await carveDiskBufferAsync(
@@ -927,9 +962,9 @@ export const App: React.FC = () => {
     scanMode,
     forceDeepRun,
     scanPartitionScope,
-    analysis.partitions,
-    analysis.sectorSize,
-    mapOffsetToPartition,
+    scanAnalysis.partitions,
+    scanAnalysis.sectorSize,
+    mapScanOffsetToPartition,
   ]);
 
   const allItems = useMemo(
@@ -1040,6 +1075,7 @@ export const App: React.FC = () => {
     setSkippedBadBytes(0);
     setNativeDiskTotalBytes(0);
     setExtraLostPartitions([]);
+    setRestoredMbrLbas(new Set());
     setScannedDevicePath(null);
     nativeDriveTargetRef.current = null;
     isPausedRef.current = false;
@@ -1297,6 +1333,7 @@ export const App: React.FC = () => {
     setSkippedBadBytes(0);
     setNativeDiskTotalBytes(totalBytes || headBytes.length);
     setExtraLostPartitions([]);
+    setRestoredMbrLbas(new Set());
     setScanPartitionScope(null);
     setDiskName(label);
     setDiskBytes(headBytes);
@@ -1542,6 +1579,7 @@ export const App: React.FC = () => {
     setDiskName(file.name);
     setDiskBytes(buf);
     setRepairedDiskBytes(null);
+    setRestoredMbrLbas(new Set());
     setLostBannerDismissed(false);
     setScanBannerDismissed(false);
     if (localCheck.partitions.some((p) => p.status === 'Deleted / Lost')) {
@@ -1567,6 +1605,7 @@ export const App: React.FC = () => {
         setDiskName(picked.name);
         setDiskBytes(bytes);
         setRepairedDiskBytes(null);
+        setRestoredMbrLbas(new Set());
         setLostBannerDismissed(false);
         setScanBannerDismissed(false);
         if (localCheck.partitions.some((p) => p.status === 'Deleted / Lost')) {
@@ -2191,12 +2230,19 @@ export const App: React.FC = () => {
     }
 
     try {
-      const patched = writeMbrPartitionTable(diskBytes, merged, analysis.sectorSize);
-      setDiskBytes(patched);
+      const sourceForMbr = repairedDiskBytes ?? diskBytes;
+      const patched = writeMbrPartitionTable(sourceForMbr, merged, analysis.sectorSize);
       setRepairedDiskBytes(patched);
-      setLostBannerDismissed(true);
+      setRestoredMbrLbas((prev) => {
+        const next = new Set(prev);
+        for (const p of toRestore) next.add(p.startLba);
+        return next;
+      });
+      if (lostPartitions.length <= toRestore.length) {
+        setLostBannerDismissed(true);
+      }
       setMbrActionNotice(
-        `Partition table patched in memory (${merged.length} primary MBR entries). Export the repaired .img or recover files.`,
+        `Partition table patched in memory (${merged.length} primary MBR entries). Existing scan results preserved — export the repaired .img or recover files.`,
       );
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed to patch MBR partition table.');
@@ -2269,6 +2315,11 @@ export const App: React.FC = () => {
           offset: target.sourceRef?.offset,
           size: target.sourceRef?.size,
           runs: target.sourceRef?.runs,
+          ntfsCompressed: target.ntfsCompressed,
+          compressedRuns: target.sourceRef?.compressedRuns,
+          compressionUnitClusters: target.sourceRef?.compressionUnitClusters,
+          volStart: target.sourceRef?.volStart,
+          clusterBytes: target.sourceRef?.clusterBytes,
           tskInode: target.sourceRef?.tskInode,
           tskOffset: target.sourceRef?.tskOffset,
           sectorSize: target.sourceRef?.sectorSize,
@@ -2390,7 +2441,7 @@ export const App: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = diskName.replace(/(\.[^.]+)?$/, '_repaired$1');
+    a.download = appendFilenameSuffix(diskName, '_repaired', 'img');
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -2781,6 +2832,7 @@ export const App: React.FC = () => {
       setDiskBytes(EMPTY_DISK_BYTES);
       setRepairedDiskBytes(null);
       setExtraLostPartitions([]);
+      setRestoredMbrLbas(new Set());
       const restoredWarnings = Array.isArray(parsed.warnings) ? [...parsed.warnings] : [];
       if (
         typeof parsed.truncatedMemoryCount === 'number' &&
@@ -4271,7 +4323,11 @@ export const App: React.FC = () => {
                   {canRestoreMbr && (
                     <button
                       type="button"
-                      onClick={() => handleRestorePartitionToMbr(lostPartitions[0])}
+                      onClick={() =>
+                        lostPartitions.length > 1
+                          ? setLostModalOpen(true)
+                          : handleRestorePartitionToMbr(lostPartitions[0])
+                      }
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#3A7AFE] hover:bg-[#2F6EEB] text-white font-medium transition-colors"
                     >
                       <Wrench className="w-3 h-3" />

@@ -3,7 +3,6 @@ const fs = require('node:fs');
 const {
   normalizeSectorSize,
   detectSectorSizeSync,
-  readAlignedSync,
   readAlignedResilientSync,
 } = require('./alignedIoCjs.cjs');
 
@@ -135,7 +134,8 @@ function isSectorAllZero(buf, offset) {
 
 function safeReadAligned(fd, dstBuf, dstOff, len, pos, sectorSize = 512) {
   try {
-    return readAlignedSync(fd, dstBuf, dstOff, len, pos, sectorSize);
+    const res = readAlignedResilientSync(fd, dstBuf, dstOff, len, pos, sectorSize);
+    return res?.bytesRead || 0;
   } catch {
     return 0;
   }
@@ -360,8 +360,9 @@ function measureJpgFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null
 function measurePngFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = null) {
   const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd);
   const hdrScratch = Buffer.allocUnsafe(12);
+  const maxPng = Math.min(maxEnd, startOffset + 64 * 1024 * 1024);
   let pos = startOffset + 8;
-  for (let i = 0; i < 256 && pos + 12 <= maxEnd; i++) {
+  for (let i = 0; i < 16384 && pos + 12 <= maxPng; i++) {
     let view = r.getSlice(pos, 12);
     if (!view) {
       if (r.readExact(pos, hdrScratch, 12) < 12) break;
@@ -369,18 +370,17 @@ function measurePngFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = nu
     }
     const len = view.readUInt32BE(0);
     const type = view.toString('ascii', 4, 8);
+    if (i === 0 && (type !== 'IHDR' || len !== 13)) return null;
     if (len > 32 * 1024 * 1024) return null;
     const nextPos = pos + 12 + len;
-    if (nextPos > maxEnd) return { size: maxEnd - startOffset, truncated: true, sizeEstimated: false };
+    if (nextPos > maxPng) return { size: maxPng - startOffset, truncated: true, sizeEstimated: false };
     pos = nextPos;
     if (type === 'IEND') return { size: pos - startOffset, truncated: false, sizeEstimated: false };
   }
+  if (pos > startOffset + 8) {
+    return { size: Math.min(maxPng - startOffset, pos - startOffset), truncated: true, sizeEstimated: false };
+  }
   return null;
-}
-
-function findMarkerInStream(fd, startOffset, maxScanLen, maxEnd, patternBuf, sectorSize = 512, ctrl = null, reader = null) {
-  const r = reader || createStreamCursorReader(fd, sectorSize, maxEnd, ctrl);
-  return r.findPattern(startOffset, maxScanLen, maxEnd, patternBuf);
 }
 
 function measurePdfFromFd(fd, startOffset, maxEnd, sectorSize = 512, ctrl = null, reader = null) {

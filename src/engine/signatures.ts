@@ -855,6 +855,13 @@ function validateAndMeasurePng(
       };
     }
   }
+  if (pos > start + 8) {
+    return {
+      size: pos - start,
+      truncated: true,
+      meta: { width, height, details: `${width}x${height} px · truncated` },
+    };
+  }
   return null;
 }
 

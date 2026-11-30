@@ -9,6 +9,8 @@ import {
 } from '../engine/desktopBridge';
 import { FileSourceRef } from '../engine/explorerTypes';
 import {
+  appendFilenameSuffix,
+  extractDriveLettersFromDiskLabel,
   isNonMediaRepairableExtension,
   repairFileBuffer,
   resolvePreferredExtension,
@@ -142,12 +144,8 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
       const origDl = extractDriveLetter(items[i]?.originalPath);
       if (origDl) letters.add(origDl);
     }
-    // Physical drive labels look like "Samsung SSD 980 (C:, D:)"
-    const parenMatch = diskName.match(/\(([^)]+)\)/);
-    if (parenMatch) {
-      for (const m of parenMatch[1].matchAll(/\b([A-Za-z]):/g)) {
-        letters.add(m[1].toUpperCase());
-      }
+    for (const dl of extractDriveLettersFromDiskLabel(diskName)) {
+      letters.add(dl);
     }
     return letters;
   }, [scannedDevicePath, items, diskName]);
@@ -239,10 +237,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
     setSaving(true);
 
     try {
-      const filteredItems = items.filter((item) => {
-        if (item.status === 'UNKNOWN') return !enableFileRepair;
-        return true;
-      });
+      const filteredItems = items;
 
       if (filteredItems.length === 0) {
         setErrorMessage('No valid recoverable files found in selection.');
@@ -310,7 +305,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
 
         if (includeRepairedImg && repairedDiskBytes) {
           reqItems.push({
-            filename: diskName.replace(/(\.[^.]+)?$/, '_repaired$1'),
+            filename: appendFilenameSuffix(diskName, '_repaired', 'img'),
             folder: 'Repaired_Disk_Image',
             sourceKind: 'memory',
             offset: 0,
@@ -521,6 +516,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
         const outName = resolvePreferredExtension(item.filename, item.extension);
         let payload = item.data;
         let itemBadSectors = 0;
+        let lznt1Decompressed = false;
 
         try {
           if (item.sourceRef?.browserFile) {
@@ -571,7 +567,10 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
               item.sourceRef.compressedRuns,
               item.sourceRef.volStart,
               item.sourceRef.clusterBytes,
+              item.sourceRef.compressionUnitClusters,
+              item.size,
             );
+            lznt1Decompressed = payload.length > 0;
           } else if (
             desktop &&
             item.sourceRef?.kind === 'native-runs' &&
@@ -688,7 +687,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
             filename: outName,
             reason: 'Raw NTFS EFS encrypted stream packed without decryption (requires Windows EFS key).',
           });
-        } else if (item.ntfsCompressed) {
+        } else if (item.ntfsCompressed && !lznt1Decompressed) {
           zipFailures.push({
             filename: outName,
             reason: 'Raw NTFS compressed stream packed without LZNT1 decompression.',
@@ -731,7 +730,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
 
       if (includeRepairedImg && repairedDiskBytes) {
         archiveFiles.push({
-          name: diskName.replace(/(\.[^.]+)?$/, '_repaired$1'),
+          name: appendFilenameSuffix(diskName, '_repaired', 'img'),
           data: repairedDiskBytes,
         });
       }

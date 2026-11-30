@@ -17,6 +17,8 @@ export interface PreviewFetchParams {
   compressedRuns?: { lcn: number; clusterCount: number }[];
   volStart?: number;
   clusterBytes?: number;
+  compressionUnitClusters?: number;
+  fileSize?: number;
 }
 
 const DEFAULT_MAX_CACHE_BYTES = 128 * 1024 * 1024; // 128 MiB bounded LRU
@@ -37,7 +39,7 @@ interface PendingJob {
 let maxCacheBytes = DEFAULT_MAX_CACHE_BYTES;
 let currentCacheBytes = 0;
 const cacheMap = new Map<string, CacheEntry>();
-const inFlightMap = new Map<string, { promise: Promise<Uint8Array>; priority: PreviewPriority }>();
+const inFlightMap = new Map<string, { promise: Promise<Uint8Array>; priority: PreviewPriority; job?: PendingJob }>();
 const waitQueue: PendingJob[] = [];
 let activeReads = 0;
 let seqCounter = 0;
@@ -69,6 +71,8 @@ export function buildPreviewCacheKey(p: Omit<PreviewFetchParams, 'priority'>): s
     p.ntfsCompressed ? '1' : '0',
     p.volStart || 0,
     p.clusterBytes || 0,
+    p.compressionUnitClusters || 0,
+    p.fileSize || 0,
     runsSig,
   ].join('|');
 }
@@ -126,7 +130,11 @@ function drainQueue(): void {
   }
 }
 
-function scheduleWithSemaphore<T>(priority: PreviewPriority, task: () => Promise<T>): Promise<T> {
+function scheduleWithSemaphore<T>(
+  priority: PreviewPriority,
+  task: () => Promise<T>,
+  onJobCreated?: (job: PendingJob) => void,
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const job: PendingJob = {
       priority,
@@ -141,6 +149,7 @@ function scheduleWithSemaphore<T>(priority: PreviewPriority, task: () => Promise
           });
       },
     };
+    onJobCreated?.(job);
     waitQueue.push(job);
     drainQueue();
   });
@@ -163,16 +172,24 @@ export async function fetchPreviewBytes(
 
   const existingFlight = inFlightMap.get(key);
   if (existingFlight) {
-    // Upgrade priority in waitQueue if an inspector request coalesces onto a thumbnail fetch
+    // Upgrade priority in both flight metadata and queued waitQueue job when an inspector request coalesces
     if (params.priority === 'inspector' && existingFlight.priority !== 'inspector') {
       existingFlight.priority = 'inspector';
+      if (existingFlight.job) {
+        existingFlight.job.priority = 'inspector';
+      }
     }
     return existingFlight.promise;
   }
 
-  const flight = {
+  const flight: { promise: Promise<Uint8Array>; priority: PreviewPriority; job?: PendingJob } = {
     priority: params.priority,
-    promise: scheduleWithSemaphore(params.priority, async () => {
+    promise: Promise.resolve(new Uint8Array(0)),
+  };
+
+  flight.promise = scheduleWithSemaphore(
+    params.priority,
+    async () => {
       const effOffset = params.kind === 'native-file' ? 0 : params.offset;
       const bytes = await bridge.readDiskBytes(
         params.devicePath,
@@ -186,15 +203,20 @@ export async function fetchPreviewBytes(
         params.compressedRuns,
         params.volStart,
         params.clusterBytes,
+        params.compressionUnitClusters,
+        params.fileSize,
       );
       if (bytes && bytes.byteLength > 0) {
         setCachedBytes(key, bytes);
       }
       return bytes ?? new Uint8Array(0);
-    }).finally(() => {
-      inFlightMap.delete(key);
-    }),
-  };
+    },
+    (job) => {
+      flight.job = job;
+    },
+  ).finally(() => {
+    inFlightMap.delete(key);
+  });
 
   inFlightMap.set(key, flight);
   return flight.promise;

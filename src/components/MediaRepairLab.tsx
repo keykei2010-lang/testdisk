@@ -17,6 +17,7 @@ import {
 import { formatBytes } from '../engine/crc32';
 import { getDesktopBridge } from '../engine/desktopBridge';
 import {
+  appendFilenameSuffix,
   diagnoseMediaFile,
   repairFileBuffer,
   resolvePreferredExtension,
@@ -351,9 +352,36 @@ export const MediaRepairLab: React.FC<MediaRepairLabProps> = ({ onOpenUnknownFil
 
   const handleSaveItem = async (item: RepairQueueItem) => {
     const preferred = resolvePreferredExtension(item.file.name, item.extension);
-    const outName = preferred.replace(/(\.[^.]+)?$/, '_repaired$1');
+    const outName = appendFilenameSuffix(preferred, '_repaired', item.extension);
 
     if (item.repairedBytes) {
+      if (desktop?.saveBinaryFile) {
+        const res = await desktop.saveBinaryFile({
+          defaultName: outName,
+          title: 'Save Repaired Media File',
+          filters: [
+            { name: `${item.extension.toUpperCase()} File`, extensions: [item.extension] },
+            { name: 'All Files', extensions: ['*'] },
+          ],
+          bytes: item.repairedBytes,
+          sourcePaths: item.nativePath ? [item.nativePath] : [],
+        });
+        if (!res.canceled) {
+          if (!res.ok && res.error) {
+            setItems((prev) =>
+              prev.map((x) => (x.id === item.id ? { ...x, resultNote: res.error } : x)),
+            );
+          } else if (res.filePath) {
+            setItems((prev) =>
+              prev.map((x) =>
+                x.id === item.id ? { ...x, resultNote: `${x.resultNote ?? 'Repaired'} · Saved to ${res.filePath}` } : x,
+              ),
+            );
+          }
+        }
+        return;
+      }
+
       const blob = new Blob([item.repairedBytes.slice().buffer], {
         type: mimeForExt(item.extension),
       });
@@ -468,7 +496,7 @@ export const MediaRepairLab: React.FC<MediaRepairLabProps> = ({ onOpenUnknownFil
           ref={mediaInputRef}
           type="file"
           multiple
-          accept=".mp4,.mov,.m4v,.3gp,.avi,.mkv,.webm,.jpg,.jpeg,.png,.webp,.bmp,.gif,.cr2,.cr3,.nef,.arw,.dng,.orf,.rw2,.tif,.tiff,.wav,.mp3,.flac,.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.epub,.zip,.apk,.jar,.kra,.ora,.kmz,.psd,.psb,.aep,.aepx,.sqlite,.db,.sqlite3,.doc,.xls,.ppt,.msg,.pst,.ost,.rpa,.rpy,.json,.xml,.svg,.html,.tar,.gz,*"
+          accept=".mp4,.mov,.m4v,.3gp,.avi,.mkv,.webm,.jpg,.jpeg,.png,.webp,.bmp,.gif,.cr2,.cr3,.nef,.arw,.dng,.orf,.rw2,.tif,.tiff,.wav,.mp3,.flac,.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.epub,.zip,.apk,.jar,.kra,.ora,.kmz,.psd,.psb,.aep,.aepx,.sqlite,.db,.sqlite3,.doc,.xls,.ppt,.msg,.pst,.ost,.rpa,.rpy,.json,.xml,.svg,.html,.tar,.gz"
           className="hidden"
           onChange={(e) => {
             if (e.target.files) void ingestFiles(e.target.files);

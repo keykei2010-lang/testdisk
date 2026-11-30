@@ -11,6 +11,33 @@ export interface MediaUrlInput {
 }
 
 /**
+ * Converts a local filesystem or Windows UNC path into a valid file:// URL.
+ */
+export function localPathToFileUrl(rawPath: string): string {
+  const slashNorm = rawPath
+    .split('')
+    .filter((ch) => ch.charCodeAt(0) >= 0x20)
+    .join('')
+    .replace(/\\/g, '/');
+
+  if (slashNorm.startsWith('//')) {
+    const uncParts = slashNorm.slice(2).split('/').filter(Boolean);
+    if (uncParts.length > 0) {
+      const [host, ...rest] = uncParts;
+      const encodedRest = rest.map((seg) => encodeURIComponent(seg)).join('/');
+      return encodedRest ? `file://${host}/${encodedRest}` : `file://${host}/`;
+    }
+  }
+
+  const cleaned = slashNorm.replace(/^\/+/, '');
+  const segments = cleaned.split('/').filter(Boolean);
+  const encoded = segments
+    .map((seg, idx) => (idx === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join('/');
+  return `file:///${encoded}`;
+}
+
+/**
  * StrictMode-safe object URL lifecycle hook.
  * Allocates and revokes Blob URLs strictly inside useEffect so React StrictMode's
  * simulated unmount + remount never leaves a component holding a revoked blob URL.
@@ -33,17 +60,7 @@ export function useMediaUrl({
     if (!enabled) return;
 
     if (nativeKind === 'native-file' && devicePath) {
-      const cleaned = devicePath
-        .split('')
-        .filter((ch) => ch.charCodeAt(0) >= 0x20)
-        .join('')
-        .replace(/\\/g, '/')
-        .replace(/^\/+/, '');
-      const segments = cleaned.split('/').filter(Boolean);
-      const encoded = segments
-        .map((seg, idx) => (idx === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
-        .join('/');
-      const fileUrl = `file:///${encoded}`;
+      const fileUrl = localPathToFileUrl(devicePath);
       let active = true;
       queueMicrotask(() => {
         if (active) setUrlState({ key: cacheKey, url: fileUrl });

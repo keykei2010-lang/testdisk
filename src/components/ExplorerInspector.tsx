@@ -277,9 +277,14 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     if (!ref?.devicePath) return;
 
     let active = true;
+    const canHydrateCompressed =
+      !focusedFile.ntfsCompressed ||
+      (Array.isArray(ref.compressedRuns) &&
+        ref.compressedRuns.length > 0 &&
+        (ref.clusterBytes ?? 0) > 0);
     const needsOnDemandCrc =
       (focusedFile.discoveryCrc32 === undefined || focusedFile.discoveryCrc32 === null) &&
-      !focusedFile.ntfsCompressed &&
+      canHydrateCompressed &&
       Boolean(desktop.hydrateEntrySample) &&
       (ref.kind === 'native-file' ||
         ref.kind === 'native-device' ||
@@ -296,6 +301,11 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
           sectorSize: ref.sectorSize,
           tskInode: ref.tskInode,
           tskOffset: ref.tskOffset,
+          ntfsCompressed: focusedFile.ntfsCompressed,
+          compressedRuns: ref.compressedRuns,
+          volStart: ref.volStart,
+          clusterBytes: ref.clusterBytes,
+          compressionUnitClusters: ref.compressionUnitClusters,
         })
         .then((hyd) => {
           if (!active || !hyd) return;
@@ -343,6 +353,8 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
       compressedRuns: ref.compressedRuns,
       volStart: ref.volStart,
       clusterBytes: ref.clusterBytes,
+      compressionUnitClusters: ref.compressionUnitClusters,
+      fileSize: focusedFile.size,
     };
     const cached = peekPreviewCache(cacheQuery);
     if (cached && cached.byteLength > 0) {

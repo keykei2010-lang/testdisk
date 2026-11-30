@@ -18,7 +18,21 @@ contextBridge.exposeInMainWorld('desktopBridge', {
   listWindowsVolumes: () => ipcRenderer.invoke('win:list-volumes'),
   listBitLockerVolumes: () => ipcRenderer.invoke('win:list-bitlocker'),
   unlockBitLocker: (params) => ipcRenderer.invoke('win:unlock-bitlocker', params),
-  readDiskBytes: (devicePath, startByte, maxBytes, tskInode, tskOffset, sectorSize, runs, ntfsCompressed, compressedRuns, volStart, clusterBytes) =>
+  readDiskBytes: (
+    devicePath,
+    startByte,
+    maxBytes,
+    tskInode,
+    tskOffset,
+    sectorSize,
+    runs,
+    ntfsCompressed,
+    compressedRuns,
+    volStart,
+    clusterBytes,
+    compressionUnitClusters,
+    fileSize,
+  ) =>
     ipcRenderer.invoke('win:read-disk-bytes', {
       devicePath,
       startByte,
@@ -31,6 +45,8 @@ contextBridge.exposeInMainWorld('desktopBridge', {
       compressedRuns,
       volStart,
       clusterBytes,
+      compressionUnitClusters,
+      fileSize,
     }),
   readDiskBytesDetailed: (devicePath, startByte, maxBytes, tskInode, tskOffset, sectorSize) =>
     ipcRenderer.invoke('win:read-disk-bytes-detailed', { devicePath, startByte, maxBytes, tskInode, tskOffset, sectorSize }),
@@ -76,4 +92,5 @@ contextBridge.exposeInMainWorld('desktopBridge', {
   },
   recoverFilesToFolder: (params) => ipcRenderer.invoke('win:recover-files', params),
   saveTextReport: (params) => ipcRenderer.invoke('win:save-text-report', params),
+  saveBinaryFile: (params) => ipcRenderer.invoke('win:save-binary-file', params),
 });

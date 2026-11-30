@@ -11,9 +11,11 @@ import { scanFatAndExfatDeletedInBuffer } from '../src/engine/fatExfat';
 import { carveDiskBuffer, FILE_FORMATS, identifyBuffer } from '../src/engine/signatures';
 import { computeCrc32 } from '../src/engine/crc32';
 import {
+  appendFilenameSuffix,
   buildCsvReport,
   computeRecoveryLikelihood,
   diagnoseMediaFile,
+  extractDriveLettersFromDiskLabel,
   extractEmbeddedJpegPreview,
   formatCompactCount,
   formatShortDate,
@@ -48,6 +50,7 @@ import {
   getPreviewCacheStats,
   peekPreviewCache,
 } from '../src/utils/previewCache';
+import { localPathToFileUrl } from '../src/utils/useMediaUrl';
 
 test('sample disk analyzes MBR + lost NTFS partition + FAT32 LFN + nested NTFS path', () => {
   const sample = buildSampleDiskImage();
@@ -4176,6 +4179,214 @@ test('Audit regression: previewCache enforces 128 MiB cap, coalesces concurrent 
   assert.deepEqual(sorted[0].letters, ['C:']);
   assert.deepEqual(sorted[1].letters, ['D:']);
 });
+
+test('full audit batch-2 regressions: previewCache escalation & compressionUnit key, UNC file://, filename/drive helpers, exFAT cross-cluster dir & root bitmap walk, >256-chunk & truncated PNG, async extent streaming', async () => {
+  const cjsReq = createRequire(import.meta.url);
+  const { scanRange } = cjsReq('../electron/scannerWorker.cjs');
+  const { streamExtentToFdAsync, streamExtentToFdSync } = cjsReq('../electron/main.cjs');
+
+  // 1. previewCache priority escalation + compressionUnitClusters cache isolation
+  clearPreviewCache(4096);
+  const startOrder: string[] = [];
+  const slowBridge = {
+    readDiskBytes: async (devicePath: string, _off: number, maxBytes: number) => {
+      startOrder.push(devicePath);
+      await new Promise((r) => setTimeout(r, 20));
+      return new Uint8Array(maxBytes).fill(devicePath.charCodeAt(0));
+    },
+  };
+  // Saturate max-2 semaphore with T1 & T2, queue T3 (normal thumb) then T4 (thumb escalated to inspector)
+  const f1 = fetchPreviewBytes({ priority: 'thumbnail', devicePath: 'T1_active', offset: 0, maxBytes: 128 }, slowBridge);
+  const f2 = fetchPreviewBytes({ priority: 'thumbnail', devicePath: 'T2_active', offset: 0, maxBytes: 128 }, slowBridge);
+  const f3 = fetchPreviewBytes({ priority: 'thumbnail', devicePath: 'T3_queued_thumb', offset: 0, maxBytes: 128 }, slowBridge);
+  const f4 = fetchPreviewBytes({ priority: 'thumbnail', devicePath: 'T4_escalated', offset: 0, maxBytes: 128 }, slowBridge);
+  const f4Promoted = fetchPreviewBytes({ priority: 'inspector', devicePath: 'T4_escalated', offset: 0, maxBytes: 128 }, slowBridge);
+  await Promise.all([f1, f2, f3, f4, f4Promoted]);
+  assert.ok(
+    startOrder.indexOf('T4_escalated') < startOrder.indexOf('T3_queued_thumb'),
+    `Expected escalated T4 before T3, got order: ${startOrder.join(',')}`,
+  );
+  // Different compressionUnitClusters must not collide in cache
+  await fetchPreviewBytes(
+    { priority: 'inspector', devicePath: 'COMP_KEY', offset: 0, maxBytes: 64, ntfsCompressed: true, compressionUnitClusters: 8 },
+    slowBridge,
+  );
+  assert.equal(
+    peekPreviewCache({ devicePath: 'COMP_KEY', offset: 0, maxBytes: 64, ntfsCompressed: true, compressionUnitClusters: 16 }),
+    null,
+  );
+  clearPreviewCache();
+
+  // 2. UNC & Windows/POSIX file:// URL construction
+  assert.equal(
+    localPathToFileUrl('\\\\fileserver\\media share\\clip #1.mp4'),
+    'file://fileserver/media%20share/clip%20%231.mp4',
+  );
+  assert.equal(
+    localPathToFileUrl('C:\\Recovery\\photo 100%.jpg'),
+    'file:///C:/Recovery/photo%20100%25.jpg',
+  );
+
+  // 3. appendFilenameSuffix & extractDriveLettersFromDiskLabel
+  assert.equal(appendFilenameSuffix('disk_image', '_repaired', 'img'), 'disk_image_repaired.img');
+  assert.equal(appendFilenameSuffix('C:\\dir.v1\\file', '_repaired', 'bin'), 'file_repaired.bin');
+  assert.equal(appendFilenameSuffix('movie.mp4', '_repaired', 'mp4'), 'movie_repaired.mp4');
+  assert.deepEqual(extractDriveLettersFromDiskLabel('WD Elements (USB 3.0) (e:, F:)'), ['E', 'F']);
+
+  // 4. exFAT: Allocation Bitmap (0x81) on 2nd root cluster + deleted entry set spanning cluster 2 -> cluster 3 boundary
+  const exImg = new Uint8Array(64 * 1024);
+  const edv = new DataView(exImg.buffer);
+  exImg[0] = 0xeb; exImg[1] = 0x76; exImg[2] = 0x90;
+  for (let i = 0; i < 8; i++) exImg[3 + i] = 'EXFAT   '.charCodeAt(i);
+  edv.setBigUint64(72, 128n, true);
+  edv.setUint32(80, 8, true); // fatOffset = sector 8 (4096 B)
+  edv.setUint32(84, 4, true); // fatLength = 4 sectors
+  edv.setUint32(88, 16, true); // clusterHeapOffset = sector 16 (8192 B)
+  edv.setUint32(96, 2, true); // root cluster = 2
+  exImg[108] = 9; // 512 B/sec
+  exImg[109] = 1; // 2 sec/cluster => 1024 B cluster
+  exImg[510] = 0x55; exImg[511] = 0xaa;
+  // Chain root directory: cluster 2 -> cluster 3 -> EOC (0xffffffff)
+  edv.setUint32(4096 + 2 * 4, 3, true);
+  edv.setUint32(4096 + 3 * 4, 0xffffffff, true);
+
+  const c2Off = 8192; // cluster 2
+  const c3Off = 9216; // cluster 3
+  // Put volume label placeholder entry (0x83) at start of cluster 2 so loop doesn't stop on 0x00 before reaching cluster 3
+  for (let off = 0; off < 992; off += 32) {
+    exImg[c2Off + off] = 0x83;
+  }
+  // Place deleted File Directory Entry (0x05, secondaryCount=2) at last 32 bytes of cluster 2 (c2Off + 992)!
+  const fdeOff = c2Off + 992;
+  exImg[fdeOff] = 0x05; // deleted file
+  exImg[fdeOff + 1] = 2; // secondaryCount = 2 (Stream Ext + File Name)
+  // Put Stream Extension (0x40) at c3Off + 0 (first 32 bytes of cluster 3!)
+  const seOff = c3Off;
+  const fNameEx = 'cross_cluster.txt';
+  exImg[seOff] = 0x40;
+  exImg[seOff + 1] = 0x02; // NoFatChain
+  exImg[seOff + 3] = fNameEx.length;
+  edv.setUint32(seOff + 20, 5, true); // data starts at cluster 5
+  edv.setUint32(seOff + 24, 15, true); // 15 bytes
+  // Put File Name entry (0x41) at c3Off + 32 (Wait: 17 chars requires 2 File Name entries -> update secondaryCount=3!)
+  exImg[fdeOff + 1] = 3;
+  const fn1Off = c3Off + 32;
+  const fn2Off = c3Off + 64;
+  exImg[fn1Off] = 0x41;
+  exImg[fn2Off] = 0x41;
+  for (let i = 0; i < 15; i++) edv.setUint16(fn1Off + 2 + i * 2, fNameEx.charCodeAt(i), true);
+  for (let i = 15; i < fNameEx.length; i++) edv.setUint16(fn2Off + 2 + (i - 15) * 2, fNameEx.charCodeAt(i), true);
+  // Put Allocation Bitmap (0x81) at c3Off + 96 (inside cluster 3, NOT cluster 2!)
+  const bmEntOff = c3Off + 96;
+  exImg[bmEntOff] = 0x81;
+  edv.setUint32(bmEntOff + 20, 4, true); // bitmap stored at cluster 4
+  edv.setUint32(bmEntOff + 24, 8, true); // 8 bytes
+  exImg[8192 + (4 - 2) * 1024] = 0b00000111; // cluster 5 free!
+  // Write file payload at cluster 5
+  for (let i = 0; i < 15; i++) exImg[8192 + (5 - 2) * 1024 + i] = 'EXFAT_CROSS_123'.charCodeAt(i);
+
+  const exAnalysis = analyzeDiskImage('exfat_cross.img', exImg);
+  const exRecs = scanFatAndExfatDeletedInBuffer(exImg, exAnalysis.partitions);
+  const crossRec = exRecs.find((r) => r.filename === fNameEx);
+  assert.ok(crossRec, 'Expected cross-cluster exFAT entry to be recovered');
+  assert.equal(crossRec.bitmapChecked, true, 'Expected Allocation Bitmap on cluster 3 to be loaded');
+  assert.equal(crossRec.overwritten, false);
+  assert.equal(Buffer.from(crossRec.reconstructedBytes).toString('ascii'), 'EXFAT_CROSS_123');
+
+  // 5. PNG > 256 chunks + truncated PNG ending cleanly at chunk boundary
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const makeChunk = (type: string, data: Buffer) => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, 'ascii');
+    data.copy(out, 8);
+    return out;
+  };
+  const ihdrData = Buffer.alloc(13);
+  ihdrData.writeUInt32BE(16, 0);
+  ihdrData.writeUInt32BE(16, 4);
+  ihdrData[8] = 8; ihdrData[9] = 2;
+  const ihdr = makeChunk('IHDR', ihdrData);
+  const textChunks = Array.from({ length: 300 }, () => makeChunk('tEXt', Buffer.from('k\0v')));
+  const iend = makeChunk('IEND', Buffer.alloc(0));
+  const fullManyPng = Buffer.concat([pngSig, ihdr, ...textChunks, iend]);
+  const truncCleanPng = Buffer.concat([pngSig, ihdr, makeChunk('IDAT', Buffer.from([1, 2, 3, 4]))]);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-audit-b2-'));
+  try {
+    const pngImg = Buffer.alloc(16384);
+    fullManyPng.copy(pngImg, 0);
+    const truncOff = 8192;
+    truncCleanPng.copy(pngImg, truncOff);
+    // Test TS carver on clean truncated slice whose maxEnd === truncCleanPng.length
+    const tsTruncCarve = carveDiskBuffer(new Uint8Array(truncCleanPng), {
+      startByte: 0,
+      endByte: truncCleanPng.length,
+      blockSize: 512,
+    });
+    const tsTruncHit = tsTruncCarve.find((c) => c.extension === 'png');
+    assert.ok(tsTruncHit && tsTruncHit.status === 'OK_TRUNCATED' && tsTruncHit.size === truncCleanPng.length);
+
+    const pngImgPath = path.join(tmpDir, 'pngs.img');
+    fs.writeFileSync(pngImgPath, pngImg);
+    const workerManyRes = await scanRange({
+      devicePath: pngImgPath,
+      rangeStart: 0,
+      rangeEnd: 8192,
+      totalLimitBytes: 8192,
+      step: 512,
+      sectorSize: 512,
+    });
+    const manyPngEntry = workerManyRes.entries.find((e: { extensionHint: string }) => e.extensionHint === 'png');
+    assert.ok(manyPngEntry && manyPngEntry.size === fullManyPng.length && manyPngEntry.truncated === false);
+
+    const truncPath = path.join(tmpDir, 'trunc.png');
+    fs.writeFileSync(truncPath, truncCleanPng);
+    const workerTruncRes = await scanRange({
+      devicePath: truncPath,
+      rangeStart: 0,
+      rangeEnd: truncCleanPng.length,
+      totalLimitBytes: truncCleanPng.length,
+      step: 512,
+      sectorSize: 512,
+    });
+    const truncPngEntry = workerTruncRes.entries.find((e: { extensionHint: string }) => e.extensionHint === 'png');
+    assert.ok(truncPngEntry && truncPngEntry.size === truncCleanPng.length && truncPngEntry.truncated === true);
+
+    // 6. streamExtentToFdAsync matches streamExtentToFdSync bit-for-bit across real + sparse runs
+    const srcBin = path.join(tmpDir, 'src_async.bin');
+    const syncOut = path.join(tmpDir, 'sync.bin');
+    const asyncOut = path.join(tmpDir, 'async.bin');
+    const payload = Buffer.alloc(16384);
+    for (let i = 0; i < payload.length; i++) payload[i] = (i * 17) & 0xff;
+    fs.writeFileSync(srcBin, payload);
+
+    const sFd = fs.openSync(srcBin, 'r');
+    const dSyncFd = fs.openSync(syncOut, 'w');
+    const dAsyncFd = fs.openSync(asyncOut, 'w');
+    try {
+      const copyBuf = Buffer.alloc(4096);
+      const zeroBuf = Buffer.alloc(1024);
+      const syncHeads: Buffer[] = [];
+      const asyncHeads: Buffer[] = [];
+      const r1Sync = streamExtentToFdSync(sFd, dSyncFd, 100, 3000, 512, copyBuf, zeroBuf, syncHeads);
+      const r2Sync = streamExtentToFdSync(sFd, dSyncFd, -1, 1500, 512, copyBuf, zeroBuf, syncHeads);
+      const r1Async = await streamExtentToFdAsync(sFd, dAsyncFd, 100, 3000, 512, copyBuf, zeroBuf, asyncHeads);
+      const r2Async = await streamExtentToFdAsync(sFd, dAsyncFd, -1, 1500, 512, copyBuf, zeroBuf, asyncHeads);
+      assert.deepEqual(r1Async, r1Sync);
+      assert.deepEqual(r2Async, r2Sync);
+      assert.deepEqual(Buffer.concat(asyncHeads), Buffer.concat(syncHeads));
+    } finally {
+      fs.closeSync(sFd);
+      fs.closeSync(dSyncFd);
+      fs.closeSync(dAsyncFd);
+    }
+    assert.deepEqual(fs.readFileSync(asyncOut), fs.readFileSync(syncOut));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

@@ -447,7 +447,7 @@ function repairPdfCjs(raw) {
   };
 }
 
-function repairOle2Cjs(raw, ext = 'doc') {
+function repairOle2Cjs(raw, _ext = 'doc') {
   if (!raw || raw.length < 512 || raw[0] !== 0xd0 || raw[1] !== 0xcf || raw[2] !== 0x11 || raw[3] !== 0xe0) return null;
   const sectorSize = raw.readUInt16LE(30) === 12 ? 4096 : 512;
   const rem = raw.length % sectorSize;

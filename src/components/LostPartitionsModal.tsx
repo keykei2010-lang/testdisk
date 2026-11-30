@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Search, Wrench, X } from 'lucide-react';
+import { formatBytes } from '../engine/crc32';
 import { PartitionEntry } from '../engine/partitions';
 import { LostPartitionScanMode } from '../engine/explorerTypes';
 
@@ -24,8 +25,10 @@ export const LostPartitionsModal: React.FC<LostPartitionsModalProps> = ({
   onRunFullPartitionSearch,
   onClose,
 }) => {
+  const [selectedIdx, setSelectedIdx] = useState(0);
   if (lostPartitions.length === 0) return null;
-  const primaryLost = lostPartitions[0];
+  const safeIdx = selectedIdx >= 0 && selectedIdx < lostPartitions.length ? selectedIdx : 0;
+  const selectedLost = lostPartitions[safeIdx];
 
   return (
     <div
@@ -57,33 +60,63 @@ export const LostPartitionsModal: React.FC<LostPartitionsModalProps> = ({
             </p>
           </div>
 
-          <div className="mx-auto w-60 rounded-lg bg-[#181B22] border border-[#2D3342] p-4 shadow-inner">
-            <div className="space-y-2.5">
-              <div className="flex items-center gap-2">
-                <span className="w-3.5 h-3.5 rounded-sm bg-[#3A7AFE] inline-flex items-center justify-center text-[9px] text-white font-bold">
-                  ✓
-                </span>
-                <span className="w-4 h-3 rounded-xs bg-sky-400/80 inline-block" />
-                <span className="h-2.5 flex-1 rounded bg-[#2D3342]" />
-              </div>
-              <div className="pl-4 space-y-2">
+          {lostPartitions.length > 1 ? (
+            <div className="text-left space-y-1.5 max-h-40 overflow-y-auto pr-1">
+              {lostPartitions.map((part, idx) => {
+                const isSelected = idx === safeIdx;
+                const fsLabel = part.detectedFs?.filesystem ?? part.typeName;
+                const volLabel = part.detectedFs?.label ? ` · ${part.detectedFs.label}` : '';
+                return (
+                  <button
+                    key={part.id}
+                    type="button"
+                    onClick={() => setSelectedIdx(idx)}
+                    className={`w-full text-left px-3 py-2 rounded-md border text-xs transition-colors flex items-center justify-between gap-2 ${
+                      isSelected
+                        ? 'bg-[#232D42] border-[#3A7AFE] text-slate-100'
+                        : 'bg-[#181B22] border-[#2D3342] text-slate-300 hover:border-[#3D465C]'
+                    }`}
+                  >
+                    <span className="truncate font-medium">
+                      {fsLabel}
+                      {volLabel}
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] text-slate-400">
+                      {formatBytes(part.sizeBytes)} · LBA {part.startLba}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="mx-auto w-60 rounded-lg bg-[#181B22] border border-[#2D3342] p-4 shadow-inner">
+              <div className="space-y-2.5">
                 <div className="flex items-center gap-2">
                   <span className="w-3.5 h-3.5 rounded-sm bg-[#3A7AFE] inline-flex items-center justify-center text-[9px] text-white font-bold">
                     ✓
                   </span>
-                  <span className="w-4 h-3 rounded-xs bg-[#4C8DFF] inline-block" />
-                  <span className="h-2 w-24 rounded bg-[#2A303E]" />
+                  <span className="w-4 h-3 rounded-xs bg-sky-400/80 inline-block" />
+                  <span className="h-2.5 flex-1 rounded bg-[#2D3342]" />
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="w-3.5 h-3.5 rounded-sm bg-[#3A7AFE] inline-flex items-center justify-center text-[9px] text-white font-bold">
-                    ✓
-                  </span>
-                  <span className="w-4 h-3 rounded-xs bg-amber-400/90 inline-block" />
-                  <span className="h-2 w-20 rounded bg-[#2A303E]" />
+                <div className="pl-4 space-y-2">
+                  <div className="flex items-center gap-2">
+                    <span className="w-3.5 h-3.5 rounded-sm bg-[#3A7AFE] inline-flex items-center justify-center text-[9px] text-white font-bold">
+                      ✓
+                    </span>
+                    <span className="w-4 h-3 rounded-xs bg-[#4C8DFF] inline-block" />
+                    <span className="h-2 w-24 rounded bg-[#2A303E]" />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="w-3.5 h-3.5 rounded-sm bg-[#3A7AFE] inline-flex items-center justify-center text-[9px] text-white font-bold">
+                      ✓
+                    </span>
+                    <span className="w-4 h-3 rounded-xs bg-amber-400/90 inline-block" />
+                    <span className="h-2 w-20 rounded bg-[#2A303E]" />
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
+          )}
 
           <div className="pt-1 flex flex-col items-center gap-2.5">
             <button
@@ -97,7 +130,7 @@ export const LostPartitionsModal: React.FC<LostPartitionsModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  onInspectLostPartition(primaryLost);
+                  onInspectLostPartition(selectedLost);
                   onClose();
                 }}
                 className="text-slate-300 hover:text-white hover:underline whitespace-nowrap"
@@ -110,7 +143,7 @@ export const LostPartitionsModal: React.FC<LostPartitionsModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      onRestoreToMbr(primaryLost);
+                      onRestoreToMbr(selectedLost);
                       onClose();
                     }}
                     className="inline-flex items-center gap-1 text-[#60A5FA] hover:underline whitespace-nowrap"

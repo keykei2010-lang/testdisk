@@ -1,0 +1,9 @@
+Disk & Partition Recovery Explorer — Audit Report
+Generated: 2026-12-01T19:43:57.029Z
+Destination: T:\P
+Saved: 0 | 64 KiB Header CRC-Verified: 0 | Repaired: 0 | Warnings/Failures: 1
+
+STATUS	SIZE_BYTES	64K_HEAD_CRC_VERIFICATION	FILENAME	SAVED_PATH
+
+WARNINGS / FAILURES:
+- JPG_W0_01342.jpg: EISDIR: illegal operation on a directory, fstat

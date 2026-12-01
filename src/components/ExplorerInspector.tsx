@@ -142,11 +142,11 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     bytes: Uint8Array;
   } | null>(null);
   const effectiveFileData =
-    focusedFile && focusedFile.data.length > 0
-      ? focusedFile.data
-      : focusedFile && hydratedPreviewState?.fileId === focusedFile.id
-        ? hydratedPreviewState.bytes
-        : focusedFile?.data;
+    focusedFile &&
+    hydratedPreviewState?.fileId === focusedFile.id &&
+    hydratedPreviewState.bytes.byteLength > focusedFile.data.length
+      ? hydratedPreviewState.bytes
+      : focusedFile?.data;
   const previewCacheKey = focusedFile
     ? `${focusedFile.id}:${focusedFile.repaired ? '1' : '0'}:${effectiveFileData?.byteLength ?? 0}`
     : 'none';
@@ -211,9 +211,11 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
   useEffect(() => {
     if (!desktop || !focusedId || focusedFamily !== 'Videos') return;
     const vidData =
-      focusedDataLen > 0
-        ? focusedFile?.data
-        : hydratedBytesForFocused;
+      hydratedBytesForFocused && hydratedBytesForFocused.byteLength > focusedDataLen
+        ? hydratedBytesForFocused
+        : focusedDataLen > 0
+          ? focusedFile?.data
+          : hydratedBytesForFocused;
     const probeKey =
       focusedRefKind === 'native-file' && focusedRefPath
         ? `${focusedId}:file:${focusedRefPath}:${focusedRepaired ? '1' : '0'}`
@@ -323,12 +325,6 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
         .catch(() => {});
     }
 
-    if (focusedFile.data.length > 0) {
-      return () => {
-        active = false;
-      };
-    }
-
     const isTextPreviewExt = [
       'pdf', 'txt', 'json', 'xml', 'svg', 'html', 'htm', 'eml',
       'aepx', 'rpy', 'py', 'ini', 'sql', 'csv', 'rtf', 'md', 'log',
@@ -340,8 +336,19 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     }
 
     const wantLen = isPreviewMedia
-      ? Math.max(4096, Math.min(focusedFile.size || 65536, 4 * 1024 * 1024))
+      ? Math.max(4096, Math.min(focusedFile.size || 65536, 16 * 1024 * 1024))
       : Math.max(4096, Math.min(focusedFile.size || 65536, 65536));
+    if (
+      focusedFile.repaired ||
+      ref.kind === 'memory' ||
+      (ref.kind === 'native-file' && !showHex && !isTextPreviewExt) ||
+      focusedFile.data.length >= wantLen
+    ) {
+      return () => {
+        active = false;
+      };
+    }
+
     const cacheQuery = {
       devicePath: ref.devicePath,
       offset: ref.offset,
@@ -359,7 +366,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
       fileSize: focusedFile.size,
     };
     const cached = peekPreviewCache(cacheQuery);
-    if (cached && cached.byteLength > 0) {
+    if (cached && cached.byteLength > focusedFile.data.length) {
       queueMicrotask(() => {
         if (active) setHydratedPreviewState({ fileId: focusedFile.id, bytes: cached });
       });
@@ -376,7 +383,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
       desktop,
     )
       .then((bytes) => {
-        if (!active || bytes.length === 0) return;
+        if (!active || bytes.length <= focusedFile.data.length) return;
         setHydratedPreviewState({ fileId: focusedFile.id, bytes });
       })
       .catch(() => {});
@@ -409,7 +416,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     ) {
       const res = await bridge.recoverFilesToFolder({
         destinationDir: null,
-        scannedDevicePath: item.sourceRef.devicePath,
+        scannedDevicePath: scannedDevicePath ?? item.sourceRef.devicePath ?? undefined,
         items: [
           {
             filename: outName,
@@ -484,11 +491,10 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
         : null,
     ].filter(Boolean);
     const hexBytes =
-      focusedFile.data.length > 0
-        ? focusedFile.data
-        : hydratedPreviewState?.fileId === focusedFile.id
-          ? hydratedPreviewState.bytes
-          : focusedFile.data;
+      hydratedPreviewState?.fileId === focusedFile.id &&
+      hydratedPreviewState.bytes.byteLength > focusedFile.data.length
+        ? hydratedPreviewState.bytes
+        : focusedFile.data;
 
     return (
       <>

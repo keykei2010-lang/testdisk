@@ -33,6 +33,7 @@ const {
   ffmpegRepairVideoFile,
 } = require('./enginesHelper.cjs');
 const {
+  repairMp4BufferCjs,
   repairMp4StreamingFileCjs,
   repairJpegBufferCjs,
   repairPngBufferCjs,
@@ -58,6 +59,17 @@ const DEFAULT_MAX_MFT_RECORDS = 2500000;
 const DEFAULT_MAX_HUNT_RECORDS = 2500000;
 const DEFAULT_MAX_HUNT_RECORDS_FULL = 10000000;
 const DEFAULT_LOST_PART_MIB_PROBES = 16384;
+const IN_MEMORY_REPAIR_LIMIT_BYTES = 64 * 1024 * 1024;
+
+function getReadableFdSizeSafe(fd, fallback = Number.MAX_SAFE_INTEGER) {
+  try {
+    const stat = fs.fstatSync(fd);
+    return Number.isFinite(stat?.size) && stat.size > 0 ? stat.size : fallback;
+  } catch {
+    // Raw Windows block devices (e.g. \\.\PhysicalDriveN) throw EISDIR on fstatSync
+    return fallback;
+  }
+}
 
 const CRC32_TABLE_CJS = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
@@ -4814,377 +4826,7 @@ if (app && typeof app.whenReady === 'function') {
     });
 
     ipcMain.handle('win:repair-media-file', async (_event, params = {}) => {
-      const ext =
-        String(params.extension || path.extname(params.filename || '') || 'mp4')
-          .toLowerCase()
-          .replace(/[^a-z0-9]/g, '')
-          .slice(0, 12) || 'bin';
-      const opToken = crypto.randomBytes(6).toString('hex');
-      const tmpBase = path.join(os.tmpdir(), `td_med_${process.pid}_${opToken}`);
-      const tmpSrc = `${tmpBase}.src.${ext}`;
-      const tmpStruct = `${tmpBase}.struct.${ext}`;
-      const tmpOut = `${tmpBase}.out.${ext}`;
-      const cleanup = (p) => {
-        try {
-          if (p && fs.existsSync(p)) fs.unlinkSync(p);
-        } catch {
-          // ignore cleanup
-        }
-      };
-
-      // Guard temp directory & dialog saves against overwriting the same scanned source drive
-      const sourceList = [params.scannedDevicePath, params.devicePath, params.filePath].filter(Boolean);
-      const tmpGuard = await checkSameSourcePaths({
-        targetPath: tmpSrc,
-        sourcePaths: sourceList,
-        allowUnverifiedDestination: Boolean(params.allowUnverifiedDestination),
-      });
-      if (tmpGuard.blocked) {
-        return {
-          ok: false,
-          tier: 'none',
-          repairedSize: 0,
-          unverifiedDestination: Boolean(tmpGuard.unverified),
-          note: tmpGuard.reason,
-          error: tmpGuard.reason,
-        };
-      }
-
-      let workPath = tmpSrc;
-      try {
-        if (params.buffer && params.buffer.length > 0) {
-          const declaredSize = Number(params.size || 0);
-          if (declaredSize > 0 && params.buffer.length < declaredSize) {
-            return {
-              ok: false,
-              tier: 'none',
-              repairedSize: params.buffer.length,
-              note: `Short memory payload (${params.buffer.length} of ${declaredSize} B).`,
-            };
-          }
-          fs.writeFileSync(tmpSrc, Buffer.from(params.buffer), { flag: 'wx' });
-        } else if (params.filePath && fs.existsSync(params.filePath)) {
-          workPath = params.filePath;
-        } else if (params.sourceKind === 'native-tsk' && params.devicePath && params.tskInode) {
-          const effSec = resolveDeviceSectorSize(params.devicePath, params.sectorSize);
-          const tskRes = await extractTskInodeToFile(
-            params.devicePath,
-            params.tskOffset || 0,
-            params.tskInode,
-            tmpSrc,
-            Number(params.size || 0),
-            effSec,
-          );
-          if (!tskRes.ok) return { ok: false, tier: 'none', repairedSize: 0, note: tskRes.error || 'TSK extraction failed' };
-        } else if (params.devicePath) {
-          const srcFd = fs.openSync(params.devicePath, 'r');
-          const sectorSize =
-            Number(params.sectorSize) > 0
-              ? normalizeSectorSize(Number(params.sectorSize))
-              : detectSectorSizeSync(srcFd);
-          const rawRanges =
-            Array.isArray(params.runs) && params.runs.length > 0
-              ? params.runs
-              : [{ offset: params.offset || 0, length: params.size || 0 }];
-          const expectedTotal = rawRanges.reduce(
-            (s, r) => s + (Number.isFinite(Number(r?.length)) ? Math.max(0, Math.floor(Number(r.length))) : 0),
-            0,
-          );
-          const declaredSize = Number(params.size || 0);
-          const hasCompressedRuns =
-            Boolean(params.ntfsCompressed) &&
-            Array.isArray(params.compressedRuns) &&
-            params.compressedRuns.length > 0 &&
-            Number(params.clusterBytes) > 0;
-          if (!hasCompressedRuns && declaredSize > 0 && expectedTotal < declaredSize) {
-            fs.closeSync(srcFd);
-            return {
-              ok: false,
-              tier: 'none',
-              repairedSize: expectedTotal,
-              note: `Incomplete extent run list (${expectedTotal} of ${declaredSize} B).`,
-            };
-          }
-          const dstFd = fs.openSync(tmpSrc, 'wx');
-          const copyChunk = Buffer.allocUnsafe(4 * 1024 * 1024);
-          const zeroChunk = Buffer.alloc(1024 * 1024);
-          let totalCopied = 0;
-          let decompressedCompressedInput = false;
-          try {
-            if (hasCompressedRuns) {
-              const limitBytes = fs.fstatSync(srcFd).size || Number.MAX_SAFE_INTEGER;
-              const maxOut = declaredSize > 0 ? declaredSize : Math.max(expectedTotal, 64 * 1024 * 1024);
-              const decRes = readOrDecompressNtfsCompressedRunsSync({
-                fd: srcFd,
-                runs: params.compressedRuns,
-                volStart: Number(params.volStart) || 0,
-                clusterBytes: Number(params.clusterBytes) || 4096,
-                compressionUnitClusters: Number(params.compressionUnitClusters) || 16,
-                fileSize: maxOut,
-                maxBytes: maxOut,
-                sectorSize,
-                limitBytes,
-                onChunk: (chunk) => {
-                  fs.writeSync(dstFd, chunk);
-                  totalCopied += chunk.length;
-                },
-              });
-              if (decRes.ok && totalCopied > 0) {
-                decompressedCompressedInput = true;
-              } else {
-                totalCopied = 0;
-                try {
-                  fs.ftruncateSync(dstFd, 0);
-                } catch {
-                  // ignore
-                }
-              }
-            }
-            if (!decompressedCompressedInput) {
-              const dummyHead = [];
-              for (const run of rawRanges) {
-                const extRes = await streamExtentToFdAsync(
-                  srcFd,
-                  dstFd,
-                  Number(run?.offset ?? -1),
-                  Number(run?.length ?? 0),
-                  sectorSize,
-                  copyChunk,
-                  zeroChunk,
-                  dummyHead,
-                );
-                totalCopied += extRes.bytesWritten;
-                if (dummyHead.length > 1) dummyHead.length = 1;
-              }
-            }
-          } finally {
-            fs.closeSync(srcFd);
-            fs.closeSync(dstFd);
-          }
-          if (!decompressedCompressedInput && expectedTotal > 0 && totalCopied < expectedTotal) {
-            return {
-              ok: false,
-              tier: 'none',
-              repairedSize: totalCopied,
-              note: `Short read while staging repair input (${totalCopied} of ${expectedTotal} B).`,
-            };
-          }
-        } else {
-          return { ok: false, tier: 'none', repairedSize: 0, note: 'No readable media source supplied.' };
-        }
-
-        const srcSize = fs.statSync(workPath).size;
-        const refBuf = params.referenceBuffer ? Buffer.from(params.referenceBuffer) : null;
-        let structuralTier = '';
-        let structuralNote = '';
-        let salvagedPreviewBuf = null;
-        let stagePath = workPath;
-
-        if (['mp4', 'mov', 'm4v', '3gp'].includes(ext)) {
-          const mp4Res = repairMp4StreamingFileCjs(workPath, tmpStruct, refBuf);
-          if (mp4Res && mp4Res.ok && fs.existsSync(tmpStruct)) {
-            stagePath = tmpStruct;
-            structuralTier = mp4Res.tier || 'structural-moov';
-            structuralNote = mp4Res.note;
-          }
-        } else if (srcSize <= 256 * 1024 * 1024) {
-          const rawBuf = fs.readFileSync(workPath);
-          if (ext === 'jpg' || ext === 'jpeg') {
-            const jpgRes = repairJpegBufferCjs(rawBuf, refBuf);
-            if (jpgRes) {
-              if (jpgRes.salvagedPreview) salvagedPreviewBuf = jpgRes.salvagedPreview;
-              if (jpgRes.data) {
-                fs.writeFileSync(tmpStruct, jpgRes.data);
-                stagePath = tmpStruct;
-                structuralTier = 'structural-jpeg';
-                structuralNote = jpgRes.note;
-              }
-            }
-          } else if (ext === 'png') {
-            const pngRes = repairPngBufferCjs(rawBuf);
-            if (pngRes && pngRes.data) {
-              fs.writeFileSync(tmpStruct, pngRes.data);
-              stagePath = tmpStruct;
-              structuralTier = 'structural-png';
-              structuralNote = pngRes.note;
-            }
-          } else if (ext === 'avi') {
-            const aviRes = repairAviBufferCjs(rawBuf);
-            if (aviRes && aviRes.data) {
-              fs.writeFileSync(tmpStruct, aviRes.data);
-              stagePath = tmpStruct;
-              structuralTier = 'structural-avi';
-              structuralNote = aviRes.note;
-            }
-          } else if (['cr2', 'cr3', 'nef', 'arw', 'dng', 'orf', 'rw2', 'tif', 'tiff'].includes(ext)) {
-            const emb = extractEmbeddedJpegCjs(rawBuf, false);
-            if (emb) {
-              salvagedPreviewBuf = emb;
-              structuralTier = 'raw-preview';
-              structuralNote = `Extracted intact embedded JPEG preview (${emb.length} B) from ${ext.toUpperCase()} Camera RAW.`;
-            }
-          } else if ((ext === 'mkv' || ext === 'webm') && rawBuf.length >= 64) {
-            let trimEnd = rawBuf.length;
-            while (trimEnd > 64 && rawBuf[trimEnd - 1] === 0x00) trimEnd--;
-            if (rawBuf.length - trimEnd >= 16) {
-              fs.writeFileSync(tmpStruct, rawBuf.subarray(0, trimEnd));
-              stagePath = tmpStruct;
-              structuralTier = 'structural-ebml';
-              structuralNote = `Trimmed ${rawBuf.length - trimEnd} B trailing null slack from ${ext.toUpperCase()}.`;
-            }
-          } else if ((ext === 'wav' || ext === 'webp') && rawBuf.length >= 12) {
-            const copy = Buffer.from(rawBuf);
-            const expectedRiffSize = Math.max(4, copy.length - 8) >>> 0;
-            let riffChanged = copy.readUInt32LE(4) !== expectedRiffSize;
-            copy.writeUInt32LE(expectedRiffSize, 4);
-            if (ext === 'wav') {
-              let pos = 12;
-              while (pos + 8 <= copy.length) {
-                const chunkId = copy.toString('ascii', pos, pos + 4);
-                const chunkLen = copy.readUInt32LE(pos + 4);
-                if (chunkId === 'data') {
-                  const expectedDataLen = Math.max(0, copy.length - (pos + 8)) >>> 0;
-                  if (chunkLen !== expectedDataLen) {
-                    copy.writeUInt32LE(expectedDataLen, pos + 4);
-                    riffChanged = true;
-                  }
-                  break;
-                }
-                if (chunkLen === 0 && !/^[a-zA-Z0-9 _-]+$/.test(chunkId)) break;
-                pos += 8 + chunkLen + (chunkLen & 1);
-              }
-            }
-            if (riffChanged) {
-              fs.writeFileSync(tmpStruct, copy);
-              stagePath = tmpStruct;
-              structuralTier = 'structural-riff';
-              structuralNote = `Recalculated ${ext.toUpperCase()} RIFF payload length.`;
-            }
-          } else if (ext === 'gif' && rawBuf.length >= 14 && rawBuf[rawBuf.length - 1] !== 0x3b) {
-            fs.writeFileSync(tmpStruct, Buffer.concat([rawBuf, Buffer.from([0x3b])]));
-            stagePath = tmpStruct;
-            structuralTier = 'structural-gif';
-            structuralNote = 'Appended missing GIF89a/87a trailer (0x3B).';
-          } else if (NON_MEDIA_REPAIR_EXTS_CJS.has(ext)) {
-            const docRes = repairNonMediaBufferCjs(ext, rawBuf);
-            if (docRes) {
-              if (docRes.salvagedPreview) salvagedPreviewBuf = docRes.salvagedPreview;
-              if (docRes.data) {
-                fs.writeFileSync(tmpStruct, docRes.data);
-                stagePath = tmpStruct;
-                structuralTier = `structural-${ext}`;
-                structuralNote = docRes.note;
-              }
-            }
-          }
-        }
-
-        let finalPath = stagePath;
-        let finalTier = structuralTier || 'none';
-        let finalNote = structuralNote;
-
-        const stageSize = fs.statSync(stagePath).size;
-        const skipFfmpegForDoc = NON_MEDIA_REPAIR_EXTS_CJS.has(ext) && ext !== 'mp3' && ext !== 'flac';
-        const skipRedundantFfmpegCopy = Boolean(structuralTier === 'structural-moov' && stageSize > 1024 * 1024 * 1024);
-
-        if (!skipFfmpegForDoc && getEngineCapabilitiesSync().ffmpeg && !skipRedundantFfmpegCopy) {
-          const ffRes = await ffmpegRepairVideoFile(stagePath, tmpOut, {
-            extension: ext,
-            allowTranscode: Boolean(params.allowTranscodeFallback),
-          });
-          if (ffRes.ok) {
-            finalPath = tmpOut;
-            finalTier = structuralTier ? `${structuralTier}+${ffRes.tier}` : ffRes.tier;
-            finalNote = structuralNote ? `${structuralNote} ${ffRes.note}` : ffRes.note;
-          }
-        }
-
-        if (finalTier === 'none' || finalTier === 'raw-preview') {
-          const isDocOrArchive = NON_MEDIA_REPAIR_EXTS_CJS.has(ext) && ext !== 'mp3' && ext !== 'flac';
-          const previewDataUrl = salvagedPreviewBuf
-            ? `data:image/jpeg;base64,${salvagedPreviewBuf.toString('base64')}`
-            : undefined;
-          return {
-            ok: false,
-            tier: finalTier === 'raw-preview' ? 'exif-preview' : 'none',
-            repairedSize: salvagedPreviewBuf ? salvagedPreviewBuf.length : srcSize,
-            previewDataUrl,
-            salvagedPreviewBytes: salvagedPreviewBuf ? new Uint8Array(salvagedPreviewBuf) : undefined,
-            note: finalNote || (
-              isDocOrArchive
-                ? `No structural patches needed or .${ext.toUpperCase()} stream cannot be rebuilt automatically (${Math.round(srcSize / 1024)} KiB).`
-                : 'Container could not be repaired automatically. Enable salvage re-encode or supply a healthy reference clip/photo.'
-            ),
-          };
-        }
-
-        let previewDataUrl;
-        if (['mp4', 'mov', 'm4v', '3gp', 'mkv', 'avi'].includes(ext)) {
-          const probe = await probeVideoFrameWithFfmpeg({ filePath: finalPath });
-          previewDataUrl = probe?.thumbnailDataUrl;
-        } else if (salvagedPreviewBuf) {
-          previewDataUrl = `data:image/jpeg;base64,${salvagedPreviewBuf.toString('base64')}`;
-        } else if (['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'].includes(ext) && fs.statSync(finalPath).size <= 16 * 1024 * 1024) {
-          const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : ext === 'bmp' ? 'image/bmp' : ext === 'gif' ? 'image/gif' : 'image/jpeg';
-          previewDataUrl = `data:${mime};base64,${fs.readFileSync(finalPath).toString('base64')}`;
-        }
-
-        const finalSize = fs.statSync(finalPath).size;
-        const shouldSaveDialog = Boolean(
-          params.saveWithDialog || (params.saveWithDialogIfLarge && finalSize > 128 * 1024 * 1024),
-        );
-        let outputPath;
-        if (shouldSaveDialog) {
-          const cleanName = appendWinFilenameSuffix(params.filename || `repaired.${ext}`, '_repaired', ext);
-          const res = await dialog.showSaveDialog({
-            title: 'Save Repaired Media File',
-            defaultPath: cleanName,
-            filters: [{ name: `${ext.toUpperCase()} File`, extensions: [ext] }, { name: 'All Files', extensions: ['*'] }],
-          });
-          if (res.canceled || !res.filePath) {
-            return { ok: true, canceled: true, tier: finalTier, repairedSize: finalSize, note: finalNote, previewDataUrl };
-          }
-          const saveGuard = await checkSameSourcePaths({
-            targetPath: res.filePath,
-            sourcePaths: sourceList,
-            allowUnverifiedDestination: Boolean(params.allowUnverifiedDestination),
-          });
-          if (saveGuard.blocked) {
-            return {
-              ok: false,
-              tier: finalTier,
-              repairedSize: finalSize,
-              unverifiedDestination: Boolean(saveGuard.unverified),
-              note: saveGuard.reason,
-              error: saveGuard.reason,
-            };
-          }
-          fs.copyFileSync(finalPath, res.filePath);
-          outputPath = res.filePath;
-        }
-
-        const repairedBytes =
-          !shouldSaveDialog && finalSize <= 128 * 1024 * 1024
-            ? new Uint8Array(fs.readFileSync(finalPath))
-            : undefined;
-
-        return {
-          ok: true,
-          tier: finalTier,
-          repairedSize: finalSize,
-          note: finalNote,
-          previewDataUrl,
-          outputPath,
-          repairedBytes,
-          salvagedPreviewBytes: salvagedPreviewBuf ? new Uint8Array(salvagedPreviewBuf) : undefined,
-        };
-      } catch (err) {
-        return { ok: false, tier: 'none', repairedSize: 0, note: 'Repair error', error: err?.message || 'Unknown error' };
-      } finally {
-        if (workPath === tmpSrc) cleanup(tmpSrc);
-        cleanup(tmpStruct);
-        cleanup(tmpOut);
-      }
+      return await repairMediaFileImpl(params);
     });
 
     ipcMain.handle('win:identify-files', async (_event, filePaths) => {
@@ -5236,7 +4878,7 @@ if (app && typeof app.whenReady === 'function') {
           let syncFd;
           try {
             syncFd = fs.openSync(devicePath, 'r');
-            const limitBytes = fs.fstatSync(syncFd).size || Number.MAX_SAFE_INTEGER;
+            const limitBytes = getReadableFdSizeSafe(syncFd, Number.MAX_SAFE_INTEGER);
             const dec = readOrDecompressNtfsCompressedRunsSync({
               fd: syncFd,
               runs: compressedRuns,
@@ -5357,7 +4999,7 @@ if (app && typeof app.whenReady === 'function') {
           let syncFd;
           try {
             syncFd = fs.openSync(devicePath, 'r');
-            const limitBytes = fs.fstatSync(syncFd).size || Number.MAX_SAFE_INTEGER;
+            const limitBytes = getReadableFdSizeSafe(syncFd, Number.MAX_SAFE_INTEGER);
             const dec = readOrDecompressNtfsCompressedRunsSync({
               fd: syncFd,
               runs: compressedRuns,
@@ -6095,8 +5737,8 @@ async function scanLostPartitionsHandlerImpl({
   }
   const fd = fs.openSync(devicePath, 'r');
   try {
-    const statSize = fs.fstatSync(fd).size;
-    const limitBytes = totalBytes > 0 ? Math.min(totalBytes, statSize || totalBytes) : statSize;
+    const statSize = getReadableFdSizeSafe(fd, 0);
+    const limitBytes = totalBytes > 0 ? (statSize > 0 ? Math.min(totalBytes, statSize) : totalBytes) : statSize;
     const sectorSize = detectSectorSizeSync(fd);
     const effectiveLostMode = lostScanMode === 'full' ? 'full' : 'adaptive';
     const effectiveMaxScanBytes = effectiveLostMode === 'full' ? 256 * 1024 * 1024 * 1024 : limitBytes;
@@ -6185,7 +5827,8 @@ async function startDriveScanHandlerImpl(
   let step = 512;
   let volumes = [];
   try {
-    limitBytes = totalBytes > 0 ? totalBytes : fs.fstatSync(fd).size;
+    const statSize = getReadableFdSizeSafe(fd, 0);
+    limitBytes = totalBytes > 0 ? totalBytes : statSize;
     sectorSize = detectSectorSizeSync(fd);
     step = Math.max(sectorSize, Math.floor(blockSize / sectorSize) * sectorSize);
     volumes = detectVolumesFromDisk(fd, limitBytes, sectorSize);
@@ -7274,7 +6917,7 @@ async function recoverFilesImpl({
         Number(item.sectorSize) > 0
           ? normalizeSectorSize(Number(item.sectorSize))
           : detectSectorSizeSync(srcFd);
-      const limitBytes = fs.fstatSync(srcFd).size || Number.MAX_SAFE_INTEGER;
+      const limitBytes = getReadableFdSizeSafe(srcFd, Number.MAX_SAFE_INTEGER);
       const headChunks = [];
       let totalWritten = 0;
       let badSectors = 0;
@@ -7576,6 +7219,683 @@ async function recoverFilesImpl({
   };
 }
 
+function runBufferStructuralRepairCjs(ext, rawBuf, refBuf) {
+  let structuralTier = '';
+  let structuralNote = '';
+  let salvagedPreviewBuf = null;
+  let repairedData = null;
+
+  if (['mp4', 'mov', 'm4v', '3gp'].includes(ext)) {
+    const mp4Res = repairMp4BufferCjs(rawBuf, refBuf);
+    if (mp4Res && mp4Res.ok && mp4Res.data) {
+      repairedData = mp4Res.data;
+      structuralTier = mp4Res.tier || 'structural-moov';
+      structuralNote = mp4Res.note;
+    }
+  } else if (ext === 'jpg' || ext === 'jpeg') {
+    const jpgRes = repairJpegBufferCjs(rawBuf, refBuf);
+    if (jpgRes) {
+      if (jpgRes.salvagedPreview) salvagedPreviewBuf = jpgRes.salvagedPreview;
+      if (jpgRes.data) {
+        repairedData = jpgRes.data;
+        structuralTier = 'structural-jpeg';
+        structuralNote = jpgRes.note;
+      }
+    }
+  } else if (ext === 'png') {
+    const pngRes = repairPngBufferCjs(rawBuf);
+    if (pngRes && pngRes.data) {
+      repairedData = pngRes.data;
+      structuralTier = 'structural-png';
+      structuralNote = pngRes.note;
+    }
+  } else if (ext === 'avi') {
+    const aviRes = repairAviBufferCjs(rawBuf);
+    if (aviRes && aviRes.data) {
+      repairedData = aviRes.data;
+      structuralTier = 'structural-avi';
+      structuralNote = aviRes.note;
+    }
+  } else if (['cr2', 'cr3', 'nef', 'arw', 'dng', 'orf', 'rw2', 'tif', 'tiff'].includes(ext)) {
+    const emb = extractEmbeddedJpegCjs(rawBuf, false);
+    if (emb) {
+      salvagedPreviewBuf = emb;
+      structuralTier = 'raw-preview';
+      structuralNote = `Extracted intact embedded JPEG preview (${emb.length} B) from ${ext.toUpperCase()} Camera RAW.`;
+    }
+  } else if ((ext === 'mkv' || ext === 'webm') && rawBuf.length >= 64) {
+    let trimEnd = rawBuf.length;
+    while (trimEnd > 64 && rawBuf[trimEnd - 1] === 0x00) trimEnd--;
+    if (rawBuf.length - trimEnd >= 16) {
+      repairedData = rawBuf.subarray(0, trimEnd);
+      structuralTier = 'structural-ebml';
+      structuralNote = `Trimmed ${rawBuf.length - trimEnd} B trailing null slack from ${ext.toUpperCase()}.`;
+    }
+  } else if ((ext === 'wav' || ext === 'webp') && rawBuf.length >= 12) {
+    const copy = Buffer.from(rawBuf);
+    const expectedRiffSize = Math.max(4, copy.length - 8) >>> 0;
+    let riffChanged = copy.readUInt32LE(4) !== expectedRiffSize;
+    copy.writeUInt32LE(expectedRiffSize, 4);
+    if (ext === 'wav') {
+      let pos = 12;
+      while (pos + 8 <= copy.length) {
+        const chunkId = copy.toString('ascii', pos, pos + 4);
+        const chunkLen = copy.readUInt32LE(pos + 4);
+        if (chunkId === 'data') {
+          const expectedDataLen = Math.max(0, copy.length - (pos + 8)) >>> 0;
+          if (chunkLen !== expectedDataLen) {
+            copy.writeUInt32LE(expectedDataLen, pos + 4);
+            riffChanged = true;
+          }
+          break;
+        }
+        if (chunkLen === 0 && !/^[a-zA-Z0-9 _-]+$/.test(chunkId)) break;
+        pos += 8 + chunkLen + (chunkLen & 1);
+      }
+    }
+    if (riffChanged) {
+      repairedData = copy;
+      structuralTier = 'structural-riff';
+      structuralNote = `Recalculated ${ext.toUpperCase()} RIFF payload length.`;
+    }
+  } else if (ext === 'gif' && rawBuf.length >= 14 && rawBuf[rawBuf.length - 1] !== 0x3b) {
+    repairedData = Buffer.concat([rawBuf, Buffer.from([0x3b])]);
+    structuralTier = 'structural-gif';
+    structuralNote = 'Appended missing GIF89a/87a trailer (0x3B).';
+  } else if (NON_MEDIA_REPAIR_EXTS_CJS.has(ext)) {
+    const docRes = repairNonMediaBufferCjs(ext, rawBuf);
+    if (docRes) {
+      if (docRes.salvagedPreview) salvagedPreviewBuf = docRes.salvagedPreview;
+      if (docRes.data) {
+        repairedData = docRes.data;
+        structuralTier = `structural-${ext}`;
+        structuralNote = docRes.note;
+      }
+    }
+  }
+
+  return { repairedData, salvagedPreviewBuf, structuralTier, structuralNote };
+}
+
+async function readRepairSourceBufferIfSmall(params, maxBytes = IN_MEMORY_REPAIR_LIMIT_BYTES) {
+  const declaredSize = Number(params.size || 0);
+  if (params.buffer && params.buffer.length > 0) {
+    if (declaredSize > 0 && params.buffer.length < declaredSize) {
+      return {
+        errorResult: {
+          ok: false,
+          tier: 'none',
+          repairedSize: params.buffer.length,
+          note: `Short memory payload (${params.buffer.length} of ${declaredSize} B).`,
+        },
+      };
+    }
+    if (params.buffer.length <= maxBytes) {
+      return { buffer: Buffer.from(params.buffer) };
+    }
+    return { tooLarge: true };
+  }
+
+  if (params.filePath && fs.existsSync(params.filePath)) {
+    const fileSize = fs.statSync(params.filePath).size;
+    if (fileSize <= maxBytes) {
+      return { buffer: fs.readFileSync(params.filePath) };
+    }
+    return { tooLarge: true };
+  }
+
+  if (params.sourceKind === 'native-tsk' && params.devicePath && params.tskInode) {
+    if (declaredSize > 0 && declaredSize <= maxBytes) {
+      const effSec = resolveDeviceSectorSize(params.devicePath, params.sectorSize);
+      const head = await readTskInodeHead(
+        params.devicePath,
+        params.tskOffset || 0,
+        params.tskInode,
+        declaredSize,
+        effSec,
+      );
+      if (head && head.length >= declaredSize) {
+        return { buffer: head };
+      }
+    }
+    return { tooLarge: declaredSize > maxBytes };
+  }
+
+  if (params.devicePath) {
+    const rawRanges =
+      Array.isArray(params.runs) && params.runs.length > 0
+        ? params.runs
+        : [{ offset: params.offset || 0, length: params.size || 0 }];
+    const expectedTotal = rawRanges.reduce(
+      (s, r) => s + (Number.isFinite(Number(r?.length)) ? Math.max(0, Math.floor(Number(r.length))) : 0),
+      0,
+    );
+    const hasCompressedRuns =
+      Boolean(params.ntfsCompressed) &&
+      Array.isArray(params.compressedRuns) &&
+      params.compressedRuns.length > 0 &&
+      Number(params.clusterBytes) > 0;
+    if (!hasCompressedRuns && declaredSize > 0 && expectedTotal < declaredSize) {
+      return {
+        errorResult: {
+          ok: false,
+          tier: 'none',
+          repairedSize: expectedTotal,
+          note: `Incomplete extent run list (${expectedTotal} of ${declaredSize} B).`,
+        },
+      };
+    }
+
+    const effectiveLen = hasCompressedRuns
+      ? (declaredSize > 0 ? declaredSize : expectedTotal)
+      : expectedTotal;
+    if (effectiveLen <= 0 || effectiveLen > maxBytes) {
+      return { tooLarge: effectiveLen > maxBytes };
+    }
+
+    if (hasCompressedRuns) {
+      let srcFd;
+      try {
+        srcFd = fs.openSync(params.devicePath, 'r');
+        const sectorSize =
+          Number(params.sectorSize) > 0
+            ? normalizeSectorSize(Number(params.sectorSize))
+            : detectSectorSizeSync(srcFd);
+        const limitBytes = getReadableFdSizeSafe(srcFd, Number.MAX_SAFE_INTEGER);
+        const decRes = readOrDecompressNtfsCompressedRunsSync({
+          fd: srcFd,
+          runs: params.compressedRuns,
+          volStart: Number(params.volStart) || 0,
+          clusterBytes: Number(params.clusterBytes) || 4096,
+          compressionUnitClusters: Number(params.compressionUnitClusters) || 16,
+          fileSize: effectiveLen,
+          maxBytes: effectiveLen,
+          sectorSize,
+          limitBytes,
+        });
+        if (decRes.ok && decRes.buffer.length > 0) {
+          return { buffer: decRes.buffer };
+        }
+      } catch {
+        // Fall through to raw read below
+      } finally {
+        if (srcFd !== undefined) {
+          try { fs.closeSync(srcFd); } catch { /* ignore */ }
+        }
+      }
+    }
+
+    const fh = await fs.promises.open(params.devicePath, 'r');
+    try {
+      const sectorHint = Number(params.sectorSize) || 0;
+      const buf =
+        Array.isArray(params.runs) && params.runs.length > 0
+          ? await readDiskRunsBytesFromFhAsync(fh, params.runs, expectedTotal, sectorHint)
+          : (await readDiskBytesDetailedFromFhAsync(fh, params.offset || 0, expectedTotal, sectorHint)).buffer;
+      if (expectedTotal > 0 && buf.length < expectedTotal) {
+        return {
+          errorResult: {
+            ok: false,
+            tier: 'none',
+            repairedSize: buf.length,
+            note: `Short read while staging repair input (${buf.length} of ${expectedTotal} B).`,
+          },
+        };
+      }
+      return { buffer: buf };
+    } finally {
+      await fh.close();
+    }
+  }
+
+  return { errorResult: { ok: false, tier: 'none', repairedSize: 0, note: 'No readable media source supplied.' } };
+}
+
+async function repairMediaFileImpl(params = {}, deps = {}) {
+  const ext =
+    String(params.extension || path.extname(params.filename || '') || 'mp4')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '')
+      .slice(0, 12) || 'bin';
+  const opToken = crypto.randomBytes(6).toString('hex');
+  const sourceList = [params.scannedDevicePath, params.devicePath, params.filePath].filter(Boolean);
+  const checkPathsFn = deps.checkSameSourcePathsFn || checkSameSourcePaths;
+  const showSaveDialogFn = deps.showSaveDialogFn || (dialog ? (opts) => dialog.showSaveDialog(opts) : null);
+  const capabilities = deps.capabilities || getEngineCapabilitiesSync();
+  const ffmpegRepairFn = deps.ffmpegRepairFn || ffmpegRepairVideoFile;
+  const probeVideoFn = deps.probeVideoFn || probeVideoFrameWithFfmpeg;
+  const refBuf = params.referenceBuffer ? Buffer.from(params.referenceBuffer) : null;
+
+  const cleanup = (p) => {
+    try {
+      if (p && fs.existsSync(p)) fs.unlinkSync(p);
+    } catch {
+      // ignore cleanup
+    }
+  };
+
+  // Phase 1: Try reading small/medium files purely in memory first (zero temp writes to os.tmpdir())
+  const memRead = await readRepairSourceBufferIfSmall(params, IN_MEMORY_REPAIR_LIMIT_BYTES);
+  if (memRead.errorResult) return memRead.errorResult;
+
+  const probeTmpGuard = await checkPathsFn({
+    targetPath: path.join(os.tmpdir(), `td_med_${process.pid}_${opToken}.src.${ext}`),
+    sourcePaths: sourceList,
+    allowUnverifiedDestination: Boolean(params.allowUnverifiedDestination),
+  });
+
+  const skipFfmpegForDoc = NON_MEDIA_REPAIR_EXTS_CJS.has(ext) && ext !== 'mp3' && ext !== 'flac';
+
+  if (memRead.buffer) {
+    const memStruct = runBufferStructuralRepairCjs(ext, memRead.buffer, refBuf);
+    const canFinishInMemory = Boolean(
+      memStruct.repairedData &&
+      (probeTmpGuard.blocked || skipFfmpegForDoc || !capabilities.ffmpeg),
+    );
+    if (canFinishInMemory) {
+      const repairedBuf = Buffer.isBuffer(memStruct.repairedData)
+        ? memStruct.repairedData
+        : Buffer.from(memStruct.repairedData);
+      let previewDataUrl;
+      if (['mp4', 'mov', 'm4v', '3gp', 'mkv', 'avi'].includes(ext)) {
+        const probe = await probeVideoFn({ buffer: repairedBuf });
+        previewDataUrl = probe?.thumbnailDataUrl;
+      } else if (memStruct.salvagedPreviewBuf) {
+        previewDataUrl = `data:image/jpeg;base64,${memStruct.salvagedPreviewBuf.toString('base64')}`;
+      } else if (['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'].includes(ext) && repairedBuf.length <= 16 * 1024 * 1024) {
+        const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : ext === 'bmp' ? 'image/bmp' : ext === 'gif' ? 'image/gif' : 'image/jpeg';
+        previewDataUrl = `data:${mime};base64,${repairedBuf.toString('base64')}`;
+      }
+
+      const finalSize = repairedBuf.length;
+      const shouldSaveDialog = Boolean(
+        params.saveWithDialog || (params.saveWithDialogIfLarge && finalSize > 128 * 1024 * 1024),
+      );
+      let outputPath;
+      if (shouldSaveDialog) {
+        if (!showSaveDialogFn) {
+          return { ok: false, tier: 'none', repairedSize: 0, note: 'Save dialog unavailable.', error: 'Save dialog unavailable.' };
+        }
+        const cleanName = appendWinFilenameSuffix(params.filename || `repaired.${ext}`, '_repaired', ext);
+        const res = await showSaveDialogFn({
+          title: 'Save Repaired Media File',
+          defaultPath: cleanName,
+          filters: [{ name: `${ext.toUpperCase()} File`, extensions: [ext] }, { name: 'All Files', extensions: ['*'] }],
+        });
+        if (res.canceled || !res.filePath) {
+          return { ok: true, canceled: true, tier: memStruct.structuralTier, repairedSize: finalSize, note: memStruct.structuralNote, previewDataUrl };
+        }
+        const saveGuard = await checkPathsFn({
+          targetPath: res.filePath,
+          sourcePaths: sourceList,
+          allowUnverifiedDestination: Boolean(params.allowUnverifiedDestination),
+        });
+        if (saveGuard.blocked) {
+          return {
+            ok: false,
+            tier: memStruct.structuralTier,
+            repairedSize: finalSize,
+            unverifiedDestination: Boolean(saveGuard.unverified),
+            note: saveGuard.reason,
+            error: saveGuard.reason,
+          };
+        }
+        fs.writeFileSync(res.filePath, repairedBuf);
+        outputPath = res.filePath;
+      }
+
+      const repairedBytes =
+        !shouldSaveDialog && finalSize <= 128 * 1024 * 1024
+          ? new Uint8Array(repairedBuf)
+          : undefined;
+
+      return {
+        ok: true,
+        tier: memStruct.structuralTier,
+        repairedSize: finalSize,
+        note: memStruct.structuralNote,
+        previewDataUrl,
+        outputPath,
+        repairedBytes,
+        salvagedPreviewBytes: memStruct.salvagedPreviewBuf ? new Uint8Array(memStruct.salvagedPreviewBuf) : undefined,
+      };
+    }
+
+    // If disk scratch is blocked by same-drive Temp AND FFmpeg isn't available to escalate anyway, return in-memory diagnostic cleanly
+    if (probeTmpGuard.blocked && (skipFfmpegForDoc || !capabilities.ffmpeg)) {
+      const previewDataUrl = memStruct.salvagedPreviewBuf
+        ? `data:image/jpeg;base64,${memStruct.salvagedPreviewBuf.toString('base64')}`
+        : undefined;
+      return {
+        ok: false,
+        tier: memStruct.structuralTier === 'raw-preview' ? 'exif-preview' : 'none',
+        repairedSize: memStruct.salvagedPreviewBuf ? memStruct.salvagedPreviewBuf.length : memRead.buffer.length,
+        previewDataUrl,
+        salvagedPreviewBytes: memStruct.salvagedPreviewBuf ? new Uint8Array(memStruct.salvagedPreviewBuf) : undefined,
+        note: memStruct.structuralNote || (
+          skipFfmpegForDoc
+            ? `No structural patches needed or .${ext.toUpperCase()} stream cannot be rebuilt automatically (${Math.round(memRead.buffer.length / 1024)} KiB).`
+            : 'Container could not be repaired automatically. Enable salvage re-encode or supply a healthy reference clip/photo.'
+        ),
+      };
+    }
+  }
+
+  // Phase 2: Disk-staged repair (large files or FFmpeg escalation)
+  // If os.tmpdir() is on the same disk being recovered, prompt for a safe destination folder on another drive
+  // and stage temporary scratch files there instead of failing with a Temp-drive block.
+  let stagingDir = os.tmpdir();
+  let preSelectedSavePath = null;
+  if (probeTmpGuard.blocked) {
+    if (!showSaveDialogFn || params.allowPromptForSafeStaging === false) {
+      return {
+        ok: false,
+        tier: 'none',
+        repairedSize: 0,
+        unverifiedDestination: Boolean(probeTmpGuard.unverified),
+        note: probeTmpGuard.reason,
+        error: probeTmpGuard.reason,
+      };
+    }
+    const cleanName = appendWinFilenameSuffix(params.filename || `repaired.${ext}`, '_repaired', ext);
+    const chosen = await showSaveDialogFn({
+      title: 'Choose Safe Drive to Repair & Save Media File (Temp is on Scanned Disk)',
+      defaultPath: cleanName,
+      filters: [{ name: `${ext.toUpperCase()} File`, extensions: [ext] }, { name: 'All Files', extensions: ['*'] }],
+    });
+    if (chosen.canceled || !chosen.filePath) {
+      return { ok: true, canceled: true, tier: 'none', repairedSize: 0, note: 'Repair canceled.' };
+    }
+    const chosenGuard = await checkPathsFn({
+      targetPath: chosen.filePath,
+      sourcePaths: sourceList,
+      allowUnverifiedDestination: Boolean(params.allowUnverifiedDestination),
+    });
+    if (chosenGuard.blocked) {
+      return {
+        ok: false,
+        tier: 'none',
+        repairedSize: 0,
+        unverifiedDestination: Boolean(chosenGuard.unverified),
+        note: chosenGuard.reason,
+        error: chosenGuard.reason,
+      };
+    }
+    preSelectedSavePath = chosen.filePath;
+    stagingDir = path.dirname(preSelectedSavePath);
+  }
+
+  const tmpBase = path.join(stagingDir, `${preSelectedSavePath ? '.td_med_' : 'td_med_'}${process.pid}_${opToken}`);
+  const tmpSrc = `${tmpBase}.src.${ext}`;
+  const tmpStruct = `${tmpBase}.struct.${ext}`;
+  const tmpOut = `${tmpBase}.out.${ext}`;
+
+  let workPath = tmpSrc;
+  try {
+    if (memRead.buffer) {
+      fs.writeFileSync(tmpSrc, memRead.buffer, { flag: 'wx' });
+    } else if (params.buffer && params.buffer.length > 0) {
+      const declaredSize = Number(params.size || 0);
+      if (declaredSize > 0 && params.buffer.length < declaredSize) {
+        return {
+          ok: false,
+          tier: 'none',
+          repairedSize: params.buffer.length,
+          note: `Short memory payload (${params.buffer.length} of ${declaredSize} B).`,
+        };
+      }
+      fs.writeFileSync(tmpSrc, Buffer.from(params.buffer), { flag: 'wx' });
+    } else if (params.filePath && fs.existsSync(params.filePath)) {
+      workPath = params.filePath;
+    } else if (params.sourceKind === 'native-tsk' && params.devicePath && params.tskInode) {
+      const effSec = resolveDeviceSectorSize(params.devicePath, params.sectorSize);
+      const tskRes = await extractTskInodeToFile(
+        params.devicePath,
+        params.tskOffset || 0,
+        params.tskInode,
+        tmpSrc,
+        Number(params.size || 0),
+        effSec,
+      );
+      if (!tskRes.ok) return { ok: false, tier: 'none', repairedSize: 0, note: tskRes.error || 'TSK extraction failed' };
+    } else if (params.devicePath) {
+      const srcFd = fs.openSync(params.devicePath, 'r');
+      const sectorSize =
+        Number(params.sectorSize) > 0
+          ? normalizeSectorSize(Number(params.sectorSize))
+          : detectSectorSizeSync(srcFd);
+      const rawRanges =
+        Array.isArray(params.runs) && params.runs.length > 0
+          ? params.runs
+          : [{ offset: params.offset || 0, length: params.size || 0 }];
+      const expectedTotal = rawRanges.reduce(
+        (s, r) => s + (Number.isFinite(Number(r?.length)) ? Math.max(0, Math.floor(Number(r.length))) : 0),
+        0,
+      );
+      const declaredSize = Number(params.size || 0);
+      const hasCompressedRuns =
+        Boolean(params.ntfsCompressed) &&
+        Array.isArray(params.compressedRuns) &&
+        params.compressedRuns.length > 0 &&
+        Number(params.clusterBytes) > 0;
+      if (!hasCompressedRuns && declaredSize > 0 && expectedTotal < declaredSize) {
+        fs.closeSync(srcFd);
+        return {
+          ok: false,
+          tier: 'none',
+          repairedSize: expectedTotal,
+          note: `Incomplete extent run list (${expectedTotal} of ${declaredSize} B).`,
+        };
+      }
+      const dstFd = fs.openSync(tmpSrc, 'wx');
+      const copyChunk = Buffer.allocUnsafe(4 * 1024 * 1024);
+      const zeroChunk = Buffer.alloc(1024 * 1024);
+      let totalCopied = 0;
+      let decompressedCompressedInput = false;
+      try {
+        if (hasCompressedRuns) {
+          const limitBytes = getReadableFdSizeSafe(srcFd, Number.MAX_SAFE_INTEGER);
+          const maxOut = declaredSize > 0 ? declaredSize : Math.max(expectedTotal, 64 * 1024 * 1024);
+          const decRes = readOrDecompressNtfsCompressedRunsSync({
+            fd: srcFd,
+            runs: params.compressedRuns,
+            volStart: Number(params.volStart) || 0,
+            clusterBytes: Number(params.clusterBytes) || 4096,
+            compressionUnitClusters: Number(params.compressionUnitClusters) || 16,
+            fileSize: maxOut,
+            maxBytes: maxOut,
+            sectorSize,
+            limitBytes,
+            onChunk: (chunk) => {
+              fs.writeSync(dstFd, chunk);
+              totalCopied += chunk.length;
+            },
+          });
+          if (decRes.ok && totalCopied > 0) {
+            decompressedCompressedInput = true;
+          } else {
+            totalCopied = 0;
+            try {
+              fs.ftruncateSync(dstFd, 0);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (!decompressedCompressedInput) {
+          const dummyHead = [];
+          for (const run of rawRanges) {
+            const extRes = await streamExtentToFdAsync(
+              srcFd,
+              dstFd,
+              Number(run?.offset ?? -1),
+              Number(run?.length ?? 0),
+              sectorSize,
+              copyChunk,
+              zeroChunk,
+              dummyHead,
+            );
+            totalCopied += extRes.bytesWritten;
+            if (dummyHead.length > 1) dummyHead.length = 1;
+          }
+        }
+      } finally {
+        fs.closeSync(srcFd);
+        fs.closeSync(dstFd);
+      }
+      if (!decompressedCompressedInput && expectedTotal > 0 && totalCopied < expectedTotal) {
+        return {
+          ok: false,
+          tier: 'none',
+          repairedSize: totalCopied,
+          note: `Short read while staging repair input (${totalCopied} of ${expectedTotal} B).`,
+        };
+      }
+    } else {
+      return { ok: false, tier: 'none', repairedSize: 0, note: 'No readable media source supplied.' };
+    }
+
+    const srcSize = fs.statSync(workPath).size;
+    let structuralTier = '';
+    let structuralNote = '';
+    let salvagedPreviewBuf = null;
+    let stagePath = workPath;
+
+    if (['mp4', 'mov', 'm4v', '3gp'].includes(ext)) {
+      const mp4Res = repairMp4StreamingFileCjs(workPath, tmpStruct, refBuf);
+      if (mp4Res && mp4Res.ok && fs.existsSync(tmpStruct)) {
+        stagePath = tmpStruct;
+        structuralTier = mp4Res.tier || 'structural-moov';
+        structuralNote = mp4Res.note;
+      }
+    } else if (srcSize <= 256 * 1024 * 1024) {
+      const rawBuf = fs.readFileSync(workPath);
+      const memStruct = runBufferStructuralRepairCjs(ext, rawBuf, refBuf);
+      if (memStruct.salvagedPreviewBuf) salvagedPreviewBuf = memStruct.salvagedPreviewBuf;
+      if (memStruct.repairedData) {
+        fs.writeFileSync(tmpStruct, memStruct.repairedData, { flag: 'wx' });
+        stagePath = tmpStruct;
+        structuralTier = memStruct.structuralTier;
+        structuralNote = memStruct.structuralNote;
+      } else if (memStruct.structuralTier) {
+        structuralTier = memStruct.structuralTier;
+        structuralNote = memStruct.structuralNote;
+      }
+    }
+
+    let finalPath = stagePath;
+    let finalTier = structuralTier || 'none';
+    let finalNote = structuralNote;
+
+    const stageSize = fs.statSync(stagePath).size;
+    const skipRedundantFfmpegCopy = Boolean(structuralTier === 'structural-moov' && stageSize > 1024 * 1024 * 1024);
+
+    if (!skipFfmpegForDoc && capabilities.ffmpeg && !skipRedundantFfmpegCopy) {
+      const ffRes = await ffmpegRepairFn(stagePath, tmpOut, {
+        extension: ext,
+        allowTranscode: Boolean(params.allowTranscodeFallback),
+      });
+      if (ffRes.ok) {
+        finalPath = tmpOut;
+        finalTier = structuralTier ? `${structuralTier}+${ffRes.tier}` : ffRes.tier;
+        finalNote = structuralNote ? `${structuralNote} ${ffRes.note}` : ffRes.note;
+      }
+    }
+
+    if (finalTier === 'none' || finalTier === 'raw-preview') {
+      const previewDataUrl = salvagedPreviewBuf
+        ? `data:image/jpeg;base64,${salvagedPreviewBuf.toString('base64')}`
+        : undefined;
+      return {
+        ok: false,
+        tier: finalTier === 'raw-preview' ? 'exif-preview' : 'none',
+        repairedSize: salvagedPreviewBuf ? salvagedPreviewBuf.length : srcSize,
+        previewDataUrl,
+        salvagedPreviewBytes: salvagedPreviewBuf ? new Uint8Array(salvagedPreviewBuf) : undefined,
+        note: finalNote || (
+          skipFfmpegForDoc
+            ? `No structural patches needed or .${ext.toUpperCase()} stream cannot be rebuilt automatically (${Math.round(srcSize / 1024)} KiB).`
+            : 'Container could not be repaired automatically. Enable salvage re-encode or supply a healthy reference clip/photo.'
+        ),
+      };
+    }
+
+    let previewDataUrl;
+    if (['mp4', 'mov', 'm4v', '3gp', 'mkv', 'avi'].includes(ext)) {
+      const probe = await probeVideoFn({ filePath: finalPath });
+      previewDataUrl = probe?.thumbnailDataUrl;
+    } else if (salvagedPreviewBuf) {
+      previewDataUrl = `data:image/jpeg;base64,${salvagedPreviewBuf.toString('base64')}`;
+    } else if (['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'].includes(ext) && fs.statSync(finalPath).size <= 16 * 1024 * 1024) {
+      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : ext === 'bmp' ? 'image/bmp' : ext === 'gif' ? 'image/gif' : 'image/jpeg';
+      previewDataUrl = `data:${mime};base64,${fs.readFileSync(finalPath).toString('base64')}`;
+    }
+
+    const finalSize = fs.statSync(finalPath).size;
+    const shouldSaveDialog = Boolean(
+      preSelectedSavePath || params.saveWithDialog || (params.saveWithDialogIfLarge && finalSize > 128 * 1024 * 1024),
+    );
+    let outputPath;
+    if (shouldSaveDialog) {
+      let targetSavePath = preSelectedSavePath;
+      if (!targetSavePath) {
+        if (!showSaveDialogFn) {
+          return { ok: false, tier: 'none', repairedSize: 0, note: 'Save dialog unavailable.', error: 'Save dialog unavailable.' };
+        }
+        const cleanName = appendWinFilenameSuffix(params.filename || `repaired.${ext}`, '_repaired', ext);
+        const res = await showSaveDialogFn({
+          title: 'Save Repaired Media File',
+          defaultPath: cleanName,
+          filters: [{ name: `${ext.toUpperCase()} File`, extensions: [ext] }, { name: 'All Files', extensions: ['*'] }],
+        });
+        if (res.canceled || !res.filePath) {
+          return { ok: true, canceled: true, tier: finalTier, repairedSize: finalSize, note: finalNote, previewDataUrl };
+        }
+        const saveGuard = await checkPathsFn({
+          targetPath: res.filePath,
+          sourcePaths: sourceList,
+          allowUnverifiedDestination: Boolean(params.allowUnverifiedDestination),
+        });
+        if (saveGuard.blocked) {
+          return {
+            ok: false,
+            tier: finalTier,
+            repairedSize: finalSize,
+            unverifiedDestination: Boolean(saveGuard.unverified),
+            note: saveGuard.reason,
+            error: saveGuard.reason,
+          };
+        }
+        targetSavePath = res.filePath;
+      }
+      fs.copyFileSync(finalPath, targetSavePath);
+      outputPath = targetSavePath;
+    }
+
+    const repairedBytes =
+      !shouldSaveDialog && finalSize <= 128 * 1024 * 1024
+        ? new Uint8Array(fs.readFileSync(finalPath))
+        : undefined;
+
+    return {
+      ok: true,
+      tier: finalTier,
+      repairedSize: finalSize,
+      note: finalNote,
+      previewDataUrl,
+      outputPath,
+      repairedBytes,
+      salvagedPreviewBytes: salvagedPreviewBuf ? new Uint8Array(salvagedPreviewBuf) : undefined,
+    };
+  } catch (err) {
+    return { ok: false, tier: 'none', repairedSize: 0, note: 'Repair error', error: err?.message || 'Unknown error' };
+  } finally {
+    if (workPath === tmpSrc) cleanup(tmpSrc);
+    cleanup(tmpStruct);
+    cleanup(tmpOut);
+  }
+}
+
 module.exports = {
   detectVolumesFromDisk,
   scanLostPartitionsFromFd,
@@ -7607,6 +7927,8 @@ module.exports = {
   parseRecycleIFileBuffer,
   buildBitLockerUnlockSpec,
   checkSameSourcePaths,
+  getReadableFdSizeSafe,
+  repairMediaFileImpl,
   readDiskBytesFromFdSync,
   readDiskRunsBytesFromFdSync,
   readDiskBytesDetailedFromFdSync,

@@ -182,22 +182,24 @@ const FileThumbnail: React.FC<ThumbnailProps> = ({ item, size = 'sm' }) => {
   const [hydratedThumb, setHydratedThumb] = useState<{ id: string; bytes: Uint8Array } | null>(null);
 
   useEffect(() => {
+    const targetLen = Math.max(4096, Math.min(item.size || 262144, 4 * 1024 * 1024));
     if (
       !desktop ||
       !isPicture ||
-      item.data.byteLength > 0 ||
+      item.repaired ||
+      item.sourceRef?.kind === 'memory' ||
       !item.sourceRef?.devicePath ||
       item.sourceRef.kind === 'native-file' ||
-      item.size > 16 * 1024 * 1024
+      item.size > 16 * 1024 * 1024 ||
+      item.data.byteLength >= targetLen
     ) {
       return;
     }
     const ref = item.sourceRef;
-    const wantLen = Math.max(4096, Math.min(item.size || 262144, 1024 * 1024));
     const query = {
       devicePath: ref.devicePath!,
       offset: ref.offset,
-      maxBytes: wantLen,
+      maxBytes: targetLen,
       kind: ref.kind,
       runs: ref.runs,
       tskInode: ref.tskInode,
@@ -211,14 +213,14 @@ const FileThumbnail: React.FC<ThumbnailProps> = ({ item, size = 'sm' }) => {
       fileSize: item.size,
     };
     const cached = peekPreviewCache(query);
-    if (cached && cached.byteLength > 0) {
+    if (cached && cached.byteLength > item.data.byteLength) {
       queueMicrotask(() => setHydratedThumb({ id: item.id, bytes: cached }));
       return;
     }
     let active = true;
     fetchPreviewBytes({ priority: 'thumbnail', ...query }, desktop)
       .then((bytes) => {
-        if (active && bytes.byteLength > 0) {
+        if (active && bytes.byteLength > item.data.byteLength) {
           setHydratedThumb({ id: item.id, bytes });
         }
       })
@@ -229,11 +231,9 @@ const FileThumbnail: React.FC<ThumbnailProps> = ({ item, size = 'sm' }) => {
   }, [desktop, isPicture, item]);
 
   const effectiveThumbData =
-    item.data.byteLength > 0
-      ? item.data
-      : hydratedThumb?.id === item.id
-        ? hydratedThumb.bytes
-        : item.data;
+    hydratedThumb?.id === item.id && hydratedThumb.bytes.byteLength > item.data.byteLength
+      ? hydratedThumb.bytes
+      : item.data;
   const cacheKey = `${item.id}:${item.repaired ? '1' : '0'}:${effectiveThumbData.byteLength}`;
   const imgUrl = useMediaUrl({
     enabled: isPicture,
@@ -1222,15 +1222,25 @@ export const App: React.FC = () => {
         matchedOffset: res?.matchedOffset ?? 0,
         matchedLength: res?.matchedLength ?? 0,
         metadata: res?.metadata
-          ? {
-              ...res.metadata,
-              details:
-                entry.details && res.metadata.details
-                  ? res.metadata.details.includes(entry.details)
-                    ? res.metadata.details
-                    : `${res.metadata.details} · ${entry.details}`
-                  : entry.details || res.metadata.details,
-            }
+          ? (() => {
+              const rawMetaDetails =
+                !sampledFullFile &&
+                !entry.truncated &&
+                (entry.sourceKind === 'carved' || isMftItem) &&
+                res.metadata.details &&
+                /^(Missing FFD9 EOI|Truncated )/i.test(res.metadata.details)
+                  ? undefined
+                  : res.metadata.details;
+              return {
+                ...res.metadata,
+                details:
+                  entry.details && rawMetaDetails
+                    ? rawMetaDetails.includes(entry.details)
+                      ? rawMetaDetails
+                      : `${rawMetaDetails} · ${entry.details}`
+                    : entry.details || rawMetaDetails,
+              };
+            })()
           : {
               details: entry.details
                 ? entry.details

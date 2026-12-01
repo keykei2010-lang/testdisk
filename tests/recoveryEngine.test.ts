@@ -4704,6 +4704,171 @@ test('Deep scan diagnostics regressions: partition size validated against physic
   }
 });
 
+test('Windows live export & repair regressions: raw-device EISDIR on fstatSync and same-drive Temp bypass in repairMediaFileImpl', async () => {
+  const cjsReq = createRequire(import.meta.url);
+  const {
+    getReadableFdSizeSafe,
+    recoverFilesImpl,
+    repairMediaFileImpl,
+  } = cjsReq('../electron/main.cjs');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-eisdir-repair-'));
+  try {
+    // 1. Simulate Windows \\.\PhysicalDriveN fstatSync throwing EISDIR during recoverFilesImpl
+    const rawDiskPath = path.join(tmpDir, 'raw_disk.img');
+    const jpgPayload = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+      0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00,
+      0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f,
+      0x00, 0xaa, 0xff, 0xd9,
+    ]);
+    const diskBuf = Buffer.alloc(4096);
+    jpgPayload.copy(diskBuf, 512);
+    fs.writeFileSync(rawDiskPath, diskBuf);
+
+    const outDir = path.join(tmpDir, 'export_out');
+    fs.mkdirSync(outDir);
+
+    const rawFd = fs.openSync(rawDiskPath, 'r');
+    const origFstatSync = fs.fstatSync;
+    const origOpenSync = fs.openSync;
+    const simulatedFds = new Set<number>([rawFd]);
+    (fs as unknown as { openSync: typeof fs.openSync }).openSync = ((
+      p: fs.PathLike,
+      flags: fs.OpenMode,
+      mode?: fs.Mode,
+    ) => {
+      const fd = origOpenSync(p, flags, mode);
+      if (p === rawDiskPath) simulatedFds.add(fd);
+      return fd;
+    }) as typeof fs.openSync;
+    (fs as unknown as { fstatSync: typeof fs.fstatSync }).fstatSync = ((fd: number) => {
+      if (simulatedFds.has(fd)) {
+        const e = Object.assign(new Error('EISDIR: illegal operation on a directory, fstat'), { code: 'EISDIR' });
+        throw e;
+      }
+      return origFstatSync(fd);
+    }) as typeof fs.fstatSync;
+
+    try {
+      assert.equal(getReadableFdSizeSafe(rawFd, 999), 999);
+      const exportRes = await recoverFilesImpl({
+        targetRoot: outDir,
+        items: [
+          {
+            filename: 'JPG_W0_01342.jpg',
+            folder: 'Pictures',
+            sourceKind: 'native-device',
+            devicePath: rawDiskPath,
+            offset: 512,
+            size: jpgPayload.length,
+            extension: 'jpg',
+            repairIfTruncated: false,
+          },
+        ],
+      });
+      assert.equal(exportRes.savedCount, 1);
+      assert.equal(exportRes.failures.length, 0);
+      assert.deepEqual(fs.readFileSync(path.join(outDir, 'Pictures', 'JPG_W0_01342.jpg')), jpgPayload);
+    } finally {
+      (fs as unknown as { fstatSync: typeof fs.fstatSync }).fstatSync = origFstatSync;
+      (fs as unknown as { openSync: typeof fs.openSync }).openSync = origOpenSync;
+      fs.closeSync(rawFd);
+    }
+
+    // 2. repairMediaFileImpl repairs a MOOV-less MP4 purely in memory even when os.tmpdir() is blocked as same-disk
+    const ftyp = Buffer.from([
+      0x00, 0x00, 0x00, 0x10, 0x66, 0x74, 0x79, 0x70,
+      0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
+    ]);
+    const h264Frames = Buffer.from([
+      0x00, 0x00, 0x00, 0x04, 0x67, 0x42, 0xc0, 0x1e,
+      0x00, 0x00, 0x00, 0x04, 0x68, 0xce, 0x38, 0x80,
+      0x00, 0x00, 0x00, 0x06, 0x65, 0x88, 0x84, 0x21, 0xa0, 0x00,
+    ]);
+    const mdatHdr = Buffer.alloc(8);
+    mdatHdr.writeUInt32BE(8 + h264Frames.length, 0);
+    mdatHdr.write('mdat', 4, 'ascii');
+    const corruptMp4 = Buffer.concat([ftyp, mdatHdr, h264Frames]);
+    corruptMp4.copy(diskBuf, 1024);
+    fs.writeFileSync(rawDiskPath, diskBuf);
+
+    const beforeTmp = new Set(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('td_med_')));
+    const memRepairRes = await repairMediaFileImpl(
+      {
+        filename: 'MP4_W0_02303.mp4',
+        extension: 'mp4',
+        sourceKind: 'native-device',
+        scannedDevicePath: '\\\\.\\PhysicalDrive3',
+        devicePath: rawDiskPath,
+        offset: 1024,
+        size: corruptMp4.length,
+        saveWithDialogIfLarge: true,
+      },
+      {
+        checkSameSourcePathsFn: async ({ targetPath }: { targetPath: string }) => {
+          if (targetPath.startsWith(os.tmpdir())) {
+            return { blocked: true, reason: 'Safety block: Temp shares PhysicalDrive3' };
+          }
+          return { blocked: false };
+        },
+        probeVideoFn: async () => null,
+        capabilities: { ffmpeg: true },
+      },
+    );
+    const afterTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('td_med_') && !beforeTmp.has(f));
+    assert.deepEqual(afterTmp, [], 'In-memory structural repair must not touch os.tmpdir()');
+    assert.equal(memRepairRes.ok, true);
+    assert.equal(memRepairRes.tier, 'structural-moov');
+    assert.ok(memRepairRes.repairedBytes && inspectMp4Health(memRepairRes.repairedBytes).hasMoov);
+
+    // 3. When FFmpeg fallback IS needed and os.tmpdir() is blocked, repairMediaFileImpl prompts for a safe destination and stages there
+    const safeSaveDir = path.join(tmpDir, 'safe_other_drive');
+    fs.mkdirSync(safeSaveDir);
+    const safeOutPath = path.join(safeSaveDir, 'MP4_W0_02303_repaired.mp4');
+    let observedStageInSafeDir = false;
+    const diskFallbackRes = await repairMediaFileImpl(
+      {
+        filename: 'MP4_W0_02303.mp4',
+        extension: 'mp4',
+        sourceKind: 'native-device',
+        scannedDevicePath: '\\\\.\\PhysicalDrive3',
+        devicePath: rawDiskPath,
+        offset: 512,
+        size: 64, // non-MP4 header bytes force FFmpeg fallback rather than structural-moov
+        allowTranscodeFallback: true,
+      },
+      {
+        checkSameSourcePathsFn: async ({ targetPath }: { targetPath: string }) => {
+          if (targetPath.startsWith(os.tmpdir()) && !targetPath.startsWith(safeSaveDir)) {
+            return { blocked: true, reason: 'Safety block: Temp shares PhysicalDrive3' };
+          }
+          return { blocked: false };
+        },
+        showSaveDialogFn: async () => ({ canceled: false, filePath: safeOutPath }),
+        ffmpegRepairFn: async (srcPath: string, dstPath: string) => {
+          observedStageInSafeDir = path.dirname(srcPath) === safeSaveDir && path.dirname(dstPath) === safeSaveDir;
+          fs.writeFileSync(dstPath, Buffer.from('FFMPEG_REPAIRED_MP4'));
+          return { ok: true, tier: 'tier1-remux', note: 'FFmpeg mock remux' };
+        },
+        probeVideoFn: async () => null,
+        capabilities: { ffmpeg: true },
+      },
+    );
+    assert.equal(observedStageInSafeDir, true);
+    assert.equal(diskFallbackRes.ok, true);
+    assert.equal(diskFallbackRes.outputPath, safeOutPath);
+    assert.equal(fs.readFileSync(safeOutPath, 'utf8'), 'FFMPEG_REPAIRED_MP4');
+    assert.deepEqual(
+      fs.readdirSync(safeSaveDir),
+      ['MP4_W0_02303_repaired.mp4'],
+      'All temporary .td_med_* scratch files must be cleaned up after safe staging',
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

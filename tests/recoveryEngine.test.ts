@@ -20,6 +20,7 @@ import {
   formatCompactCount,
   formatShortDate,
   isRepairableExplorerFile,
+  makeUniqueArchivePath,
   repairAviBuffer,
   repairFileBuffer,
   repairJpegBuffer,
@@ -1661,6 +1662,7 @@ test('main.cjs security & integrity helpers: BitLocker env vars, same-disk block
     });
     assert.equal(badRes.savedCount, 0);
     assert.equal(badRes.failures.length, 1);
+    assert.ok(badRes.reportPath?.endsWith('Recovery-Audit-Report.txt'));
 
     // Valid CRC + repair keeps untouched original when keepOriginalOnRepair=true
     const okRes = await recoverFilesImpl({
@@ -1684,7 +1686,7 @@ test('main.cjs security & integrity helpers: BitLocker env vars, same-disk block
     assert.equal(okRes.verifiedCount, 1);
     assert.equal(okRes.repairedCount, 1);
     assert.equal(okRes.originalKeptCount, 1);
-    assert.ok(okRes.reportPath?.endsWith('Recovery-Audit-Report.txt'));
+    assert.ok(okRes.reportPath?.endsWith('Recovery-Audit-Report_2.txt'));
     const outSubdir = path.join(destDir, 'Documents');
     const filesOut = fs.readdirSync(outSubdir);
     assert.ok(filesOut.some((f) => f === 'doc.json'));
@@ -4382,6 +4384,220 @@ test('full audit batch-2 regressions: previewCache escalation & compressionUnit 
       fs.closeSync(dAsyncFd);
     }
     assert.deepEqual(fs.readFileSync(asyncOut), fs.readFileSync(syncOut));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Tier 1 safety regressions (C1, H1, H4, H8): multi-extent/reparse/hard-link blocks, no-replace exclusive export + unique auto-rename + parallel safety, case-insensitive archive paths, and zero-temp-write video probe', async () => {
+  const cjsReq = createRequire(import.meta.url);
+  const { checkSameSourcePaths, recoverFilesImpl } = cjsReq('../electron/main.cjs');
+  const { probeVideoFrameWithFfmpeg } = cjsReq('../electron/enginesHelper.cjs');
+
+  // C1.1: Multi-extent spanned volume (devicePaths includes active PhysicalDrive2 even though primary devicePath is PhysicalDrive0)
+  const multiExtentBlock = await checkSameSourcePaths({
+    targetPath: 'M:\\MountedRecovery',
+    sourcePaths: ['\\\\.\\PhysicalDrive2'],
+    platform: 'win32',
+    resolveBackingDriveFn: async () => ({
+      devicePath: '\\\\.\\PhysicalDrive0',
+      devicePaths: ['\\\\.\\PhysicalDrive0', '\\\\.\\PhysicalDrive2'],
+      driveLetter: 'M:',
+    }),
+  });
+  assert.equal(multiExtentBlock.blocked, true);
+
+  // C1.2: Same volume GUID or redirected mounted-folder drive letter
+  const sameGuidBlock = await checkSameSourcePaths({
+    targetPath: 'C:\\MountPoints\\DriveE\\Out',
+    sourcePaths: ['\\\\.\\E:'],
+    platform: 'win32',
+    resolveBackingDriveFn: async (target: string) => {
+      if (target.toUpperCase().startsWith('E:')) {
+        return {
+          devicePath: '\\\\.\\PhysicalDrive1',
+          devicePaths: ['\\\\.\\PhysicalDrive1'],
+          volumeGuid: '\\\\?\\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\\',
+          driveLetter: 'E:',
+        };
+      }
+      return {
+        devicePath: '\\\\.\\PhysicalDrive9',
+        devicePaths: ['\\\\.\\PhysicalDrive9'],
+        volumeGuid: '\\\\?\\Volume{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\\',
+        driveLetter: 'C:',
+      };
+    },
+  });
+  assert.equal(sameGuidBlock.blocked, true);
+
+  const redirectedLetterBlock = await checkSameSourcePaths({
+    targetPath: 'C:\\MountPoints\\PointToE\\Out',
+    sourcePaths: ['\\\\.\\E:'],
+    platform: 'win32',
+    resolveBackingDriveFn: async (target: string) => {
+      if (target.toUpperCase().startsWith('E:')) {
+        return { devicePath: '\\\\.\\PhysicalDrive1', devicePaths: ['\\\\.\\PhysicalDrive1'], driveLetter: 'E:' };
+      }
+      return { devicePath: '\\\\.\\PhysicalDrive9', devicePaths: ['\\\\.\\PhysicalDrive9'], driveLetter: 'E:' };
+    },
+  });
+  assert.equal(redirectedLetterBlock.blocked, true);
+
+  // C1.3: Explicit allowUnverifiedDestination=true permits unverified destination while false blocks
+  const unverifiedOverride = await checkSameSourcePaths({
+    targetPath: 'Z:\\VirtualVolume',
+    sourcePaths: ['\\\\.\\PhysicalDrive1'],
+    platform: 'win32',
+    resolveBackingDriveFn: async () => null,
+    allowUnverifiedDestination: true,
+  });
+  assert.equal(unverifiedOverride.blocked, false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-tier1-'));
+  try {
+    // C1.4: Real symlink directory and hard link aliasing active source on host OS
+    const sourceDir = path.join(tmpDir, 'source_drive');
+    const outsideDir = path.join(tmpDir, 'outside_drive');
+    fs.mkdirSync(sourceDir);
+    fs.mkdirSync(outsideDir);
+    const sourceImg = path.join(sourceDir, 'captured.img');
+    fs.writeFileSync(sourceImg, Buffer.from('SOURCE_IMAGE_BYTES'));
+
+    const hardLinkedCopy = path.join(outsideDir, 'hardlink_alias.img');
+    fs.linkSync(sourceImg, hardLinkedCopy);
+    const hardLinkGuard = await checkSameSourcePaths({
+      targetPath: hardLinkedCopy,
+      sourcePaths: [sourceImg],
+    });
+    assert.equal(hardLinkGuard.blocked, true, 'Hard link to active source image must be blocked');
+
+    const symlinkToSourceDir = path.join(outsideDir, 'junction_to_source');
+    fs.symlinkSync(sourceDir, symlinkToSourceDir, 'dir');
+    const symlinkGuard = await checkSameSourcePaths({
+      targetPath: path.join(symlinkToSourceDir, 'recovered.bin'),
+      sourcePaths: [sourceDir],
+    });
+    assert.equal(symlinkGuard.blocked, true, 'Symlink/junction resolving inside active source directory must be blocked');
+
+    // H1.1: Pre-existing .partial file is NEVER truncated/deleted; pre-existing dest, _original, and Audit Report auto-rename cleanly
+    const outDir = path.join(tmpDir, 'safe_out');
+    const docsDir = path.join(outDir, 'Docs');
+    fs.mkdirSync(docsDir, { recursive: true });
+    const sentinelPartial = path.join(docsDir, 'doc.json.partial');
+    fs.writeFileSync(sentinelPartial, 'DO_NOT_OVERWRITE_PARTIAL');
+    const existingDoc = path.join(docsDir, 'doc.json');
+    fs.writeFileSync(existingDoc, '{"existing":true}');
+    const existingOrig = path.join(docsDir, 'doc_original.json');
+    fs.writeFileSync(existingOrig, '{"existingOrig":true}');
+    const existingReport = path.join(outDir, 'Recovery-Audit-Report.txt');
+    fs.writeFileSync(existingReport, 'PRIOR_AUDIT_REPORT');
+
+    const truncJson1 = Buffer.from('{"run":1\0\0', 'utf8');
+    const r1 = await recoverFilesImpl({
+      targetRoot: outDir,
+      keepOriginalOnRepair: true,
+      items: [
+        {
+          filename: 'doc.json',
+          folder: 'Docs',
+          sourceKind: 'memory',
+          offset: 0,
+          size: truncJson1.length,
+          memoryBytes: new Uint8Array(truncJson1),
+          extension: 'json',
+          repairIfTruncated: true,
+        },
+      ],
+    });
+    assert.equal(r1.savedCount, 1);
+    assert.equal(r1.repairedCount, 1);
+    assert.equal(r1.originalKeptCount, 1);
+    assert.equal(fs.readFileSync(sentinelPartial, 'utf8'), 'DO_NOT_OVERWRITE_PARTIAL');
+    assert.equal(fs.readFileSync(existingDoc, 'utf8'), '{"existing":true}');
+    assert.equal(fs.readFileSync(existingOrig, 'utf8'), '{"existingOrig":true}');
+    assert.equal(fs.readFileSync(existingReport, 'utf8'), 'PRIOR_AUDIT_REPORT');
+    assert.ok(fs.existsSync(path.join(docsDir, 'doc_2.json')));
+    assert.ok(fs.existsSync(path.join(docsDir, 'doc_original_2.json')));
+    assert.equal(path.basename(r1.reportPath), 'Recovery-Audit-Report_2.txt');
+
+    // H1.2: Concurrent exports with identical filenames never overwrite each other
+    const parDir = path.join(tmpDir, 'parallel_out');
+    fs.mkdirSync(parDir);
+    const makeItem = (marker: string) => ({
+      filename: 'same.bin',
+      folder: 'Batch',
+      sourceKind: 'memory' as const,
+      offset: 0,
+      size: marker.length,
+      memoryBytes: new Uint8Array(Buffer.from(marker, 'utf8')),
+      extension: 'bin',
+      repairIfTruncated: false,
+    });
+    const parRes = await Promise.all([
+      recoverFilesImpl({ targetRoot: parDir, items: [makeItem('PAYLOAD_A')] }),
+      recoverFilesImpl({ targetRoot: parDir, items: [makeItem('PAYLOAD_B')] }),
+      recoverFilesImpl({ targetRoot: parDir, items: [makeItem('PAYLOAD_C')] }),
+    ]);
+    assert.equal(parRes.reduce((s, r) => s + r.savedCount, 0), 3);
+    const batchFiles = fs.readdirSync(path.join(parDir, 'Batch')).sort();
+    assert.deepEqual(batchFiles, ['same.bin', 'same_2.bin', 'same_3.bin']);
+    const batchContents = batchFiles.map((f) => fs.readFileSync(path.join(parDir, 'Batch', f), 'utf8')).sort();
+    assert.deepEqual(batchContents, ['PAYLOAD_A', 'PAYLOAD_B', 'PAYLOAD_C']);
+
+    // H1.3: Symlink inside destination folder hierarchy is blocked cleanly
+    const symDestRoot = path.join(tmpDir, 'sym_dest_root');
+    fs.mkdirSync(symDestRoot);
+    fs.symlinkSync(outsideDir, path.join(symDestRoot, 'Docs'), 'dir');
+    const symDestRes = await recoverFilesImpl({
+      targetRoot: symDestRoot,
+      items: [
+        {
+          filename: 'escape.txt',
+          folder: 'Docs',
+          sourceKind: 'memory',
+          offset: 0,
+          size: 4,
+          memoryBytes: new Uint8Array(Buffer.from('TEST')),
+          extension: 'txt',
+          repairIfTruncated: false,
+        },
+      ],
+    });
+    assert.equal(symDestRes.savedCount, 0);
+    assert.equal(symDestRes.failures.length, 1);
+    assert.match(symDestRes.failures[0].reason, /symbolic link|junction/i);
+    assert.equal(fs.existsSync(path.join(outsideDir, 'escape.txt')), false);
+
+    // H4: Case-insensitive ZIP archive path uniqueness
+    const usedZip = new Set<string>();
+    assert.equal(makeUniqueArchivePath('Pictures', 'Photo.jpg', usedZip), 'Pictures/Photo.jpg');
+    assert.equal(makeUniqueArchivePath('pictures', 'photo.jpg', usedZip), 'pictures/photo_2.jpg');
+    assert.equal(makeUniqueArchivePath('PICTURES', 'PHOTO.JPG', usedZip), 'PICTURES/PHOTO_3.JPG');
+
+    // H8: probeVideoFrameWithFfmpeg with memory buffer never writes td_vid_* temp files to os.tmpdir()
+    const beforeTmp = new Set(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('td_vid_')));
+    const origWriteFileSync = fs.writeFileSync;
+    let wroteTmpVid = false;
+    (fs as unknown as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = ((
+      p: fs.PathOrFileDescriptor,
+      ...rest: unknown[]
+    ) => {
+      if (typeof p === 'string' && path.basename(p).startsWith('td_vid_')) {
+        wroteTmpVid = true;
+      }
+      return (origWriteFileSync as (...a: unknown[]) => unknown).call(fs, p, ...rest);
+    }) as typeof fs.writeFileSync;
+    try {
+      await probeVideoFrameWithFfmpeg({
+        buffer: Buffer.from([0x00, 0x00, 0x00, 0x10, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]),
+      });
+    } finally {
+      (fs as unknown as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = origWriteFileSync;
+    }
+    const afterTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('td_vid_') && !beforeTmp.has(f));
+    assert.equal(wroteTmpVid, false, 'Video probe must not write td_vid_* scratch files via writeFileSync');
+    assert.deepEqual(afterTmp, [], 'Video probe must leave zero td_vid_* files in os.tmpdir()');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

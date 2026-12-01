@@ -179,6 +179,7 @@ export interface RepairMediaFileParams {
   filename: string;
   extension: string;
   filePath?: string;
+  scannedDevicePath?: string;
   buffer?: Uint8Array;
   sourceKind?: 'memory' | 'native-device' | 'native-runs' | 'native-file' | 'native-tsk';
   devicePath?: string;
@@ -197,6 +198,7 @@ export interface RepairMediaFileParams {
   allowTranscodeFallback?: boolean;
   saveWithDialog?: boolean;
   saveWithDialogIfLarge?: boolean;
+  allowUnverifiedDestination?: boolean;
 }
 
 export interface RepairMediaFileResult {
@@ -271,6 +273,7 @@ export interface DesktopBridge {
     tskOffset?: number;
     sectorSize?: number;
     devicePath?: string;
+    scannedDevicePath?: string;
   }) => Promise<VideoPreviewResult | null>;
   repairMediaFile: (params: RepairMediaFileParams) => Promise<RepairMediaFileResult>;
   identifyFilesNative: (filePaths: string[]) => Promise<Record<string, string>>;

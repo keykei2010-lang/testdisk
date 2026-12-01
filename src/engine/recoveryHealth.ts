@@ -731,3 +731,40 @@ export async function runRecoverySelfTest(): Promise<RecoverySelfTestResult> {
     checks,
   };
 }
+
+export function sanitizeFsSegment(name: string, fallback = '_'): string {
+  const noCtrl = Array.from(name, (ch) => (ch.charCodeAt(0) < 32 ? '_' : ch)).join('');
+  const cleaned = noCtrl
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/[. ]+$/g, '')
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
+  return cleaned;
+}
+
+export function makeUniqueArchivePath(folder: string, filename: string, used: Set<string>): string {
+  const cleanFile = sanitizeFsSegment(filename, 'recovered_file');
+  const cleanFolder =
+    folder
+      .split('/')
+      .map((s) => s.trim())
+      .filter((s) => Boolean(s) && s !== '.' && s !== '..')
+      .map((s) => sanitizeFsSegment(s))
+      .join('/') || 'Recovered';
+  const basePath = `${cleanFolder}/${cleanFile}`;
+  const baseKey = basePath.toLowerCase();
+  if (!used.has(baseKey)) {
+    used.add(baseKey);
+    return basePath;
+  }
+  const dot = cleanFile.lastIndexOf('.');
+  const stem = dot > 0 ? cleanFile.slice(0, dot) : cleanFile;
+  const ext = dot > 0 ? cleanFile.slice(dot) : '';
+  let idx = 2;
+  while (used.has(`${cleanFolder}/${stem}_${idx}${ext}`.toLowerCase())) {
+    idx++;
+  }
+  const unique = `${cleanFolder}/${stem}_${idx}${ext}`;
+  used.add(unique.toLowerCase());
+  return unique;
+}

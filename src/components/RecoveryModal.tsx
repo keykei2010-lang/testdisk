@@ -12,8 +12,10 @@ import {
   appendFilenameSuffix,
   extractDriveLettersFromDiskLabel,
   isNonMediaRepairableExtension,
+  makeUniqueArchivePath,
   repairFileBuffer,
   resolvePreferredExtension,
+  sanitizeFsSegment,
 } from '../engine/recoveryHealth';
 
 export interface RecoverableItem {
@@ -68,39 +70,80 @@ function extractDriveLetter(pathStr?: string | null): string | null {
   return m ? m[1].toUpperCase() : null;
 }
 
-function sanitizeFsSegment(name: string, fallback = '_'): string {
-  const noCtrl = Array.from(name, (ch) => (ch.charCodeAt(0) < 32 ? '_' : ch)).join('');
-  const cleaned = noCtrl
-    .replace(/[<>:"/\\|?*]/g, '_')
-    .replace(/[. ]+$/g, '')
-    .trim();
-  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
-  return cleaned;
-}
 
-function makeUniqueArchivePath(folder: string, filename: string, used: Set<string>): string {
-  const cleanFile = sanitizeFsSegment(filename, 'recovered_file');
-  const cleanFolder = folder
-    .split('/')
-    .map((s) => s.trim())
-    .filter((s) => Boolean(s) && s !== '.' && s !== '..')
-    .map((s) => sanitizeFsSegment(s))
-    .join('/') || 'Recovered';
-  const basePath = `${cleanFolder}/${cleanFile}`;
-  if (!used.has(basePath)) {
-    used.add(basePath);
-    return basePath;
+
+type IterableDirectoryHandle = FileSystemDirectoryHandle & {
+  keys?: () => AsyncIterable<string>;
+  values?: () => AsyncIterable<{ name?: string }>;
+};
+
+async function reserveUniqueBrowserDirFilename(
+  dirHandle: FileSystemDirectoryHandle,
+  folderKey: string,
+  rawName: string,
+  dirUsedNames: Map<string, Set<string>>,
+): Promise<string> {
+  const cleanFile = sanitizeFsSegment(rawName, 'recovered_file');
+  let usedNames = dirUsedNames.get(folderKey);
+  if (!usedNames) {
+    usedNames = new Set<string>();
+    const iterHandle = dirHandle as IterableDirectoryHandle;
+    try {
+      if (typeof iterHandle.keys === 'function') {
+        for await (const entryName of iterHandle.keys()) {
+          if (entryName) usedNames.add(entryName.toLowerCase());
+        }
+      } else if (typeof iterHandle.values === 'function') {
+        for await (const entry of iterHandle.values()) {
+          if (entry?.name) usedNames.add(entry.name.toLowerCase());
+        }
+      }
+    } catch {
+      // Fallback to direct handle probe below if iteration is unsupported
+    }
+    dirUsedNames.set(folderKey, usedNames);
   }
+
+  const entryExists = async (name: string): Promise<boolean> => {
+    if (usedNames.has(name.toLowerCase())) return true;
+    try {
+      await dirHandle.getFileHandle(name, { create: false });
+      usedNames.add(name.toLowerCase());
+      return true;
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'TypeMismatchError') {
+        usedNames.add(name.toLowerCase());
+        return true;
+      }
+    }
+    try {
+      await dirHandle.getDirectoryHandle(name, { create: false });
+      usedNames.add(name.toLowerCase());
+      return true;
+    } catch {
+      // ignore NotFoundError
+    }
+    return false;
+  };
+
+  if (!(await entryExists(cleanFile))) {
+    usedNames.add(cleanFile.toLowerCase());
+    return cleanFile;
+  }
+
   const dot = cleanFile.lastIndexOf('.');
   const stem = dot > 0 ? cleanFile.slice(0, dot) : cleanFile;
   const ext = dot > 0 ? cleanFile.slice(dot) : '';
-  let idx = 2;
-  while (used.has(`${cleanFolder}/${stem}_${idx}${ext}`)) {
-    idx++;
+  for (let idx = 2; idx < 10000; idx++) {
+    const candidate = `${stem}_${idx}${ext}`;
+    if (!(await entryExists(candidate))) {
+      usedNames.add(candidate.toLowerCase());
+      return candidate;
+    }
   }
-  const unique = `${cleanFolder}/${stem}_${idx}${ext}`;
-  used.add(unique);
-  return unique;
+  const fallback = `${stem}_${Date.now()}${ext}`;
+  usedNames.add(fallback.toLowerCase());
+  return fallback;
 }
 
 export const RecoveryModal: React.FC<RecoveryModalProps> = ({
@@ -126,7 +169,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
   const [keepOriginalOnRepair, setKeepOriginalOnRepair] = useState<boolean>(true);
   const [allowUnverifiedDestination, setAllowUnverifiedDestination] = useState<boolean>(false);
   const [unverifiedPrompt, setUnverifiedPrompt] = useState<boolean>(false);
-  const [includeRepairedImg, setIncludeRepairedImg] = useState<boolean>(!!repairedDiskBytes && !scannedDevicePath);
+  const [includeRepairedImg, setIncludeRepairedImg] = useState<boolean>(!!repairedDiskBytes);
   const [saving, setSaving] = useState<boolean>(false);
   const [resultMessage, setResultMessage] = useState<string | null>(null);
   const [reportPath, setReportPath] = useState<string | null>(null);
@@ -156,7 +199,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
     selectedDriveLetter !== null &&
     sourceDriveLetters.has(selectedDriveLetter);
   const zipSameDriveRisk =
-    destinationMode === 'zip' && sourceDriveLetters.size > 0;
+    !desktop && destinationMode === 'zip' && sourceDriveLetters.size > 0;
   const hasNtfsRawStreams = items.some((i) => i.ntfsCompressed || i.ntfsEncrypted);
 
   useEffect(() => {
@@ -366,7 +409,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
         let repairedCount = 0;
         let originalKeptCount = 0;
         const localFailures: NativeRecoverFailure[] = [];
-        const usedPaths = new Set<string>();
+        const dirUsedNames = new Map<string, Set<string>>();
         for (const item of filteredItems) {
           const folder = resolveOutputFolder(item);
           const outName = resolvePreferredExtension(item.filename, item.extension);
@@ -421,23 +464,35 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
             }
           }
 
-          const uniquePath = makeUniqueArchivePath(folder, outName, usedPaths);
-          const lastSlash = uniquePath.lastIndexOf('/');
-          const uniqueFolder = lastSlash >= 0 ? uniquePath.slice(0, lastSlash) : folder;
-          const uniqueFilename = lastSlash >= 0 ? uniquePath.slice(lastSlash + 1) : uniquePath;
-          const parts = uniqueFolder.split('/').filter(Boolean);
+          const parts = folder
+            .split('/')
+            .map((s) => s.trim())
+            .filter((s) => Boolean(s) && s !== '.' && s !== '..')
+            .map((s) => sanitizeFsSegment(s));
+          const normalizedParts = parts.length > 0 ? parts : ['Recovered'];
+          const folderKey = normalizedParts.join('/').toLowerCase();
           let curDir = rootHandle;
-          for (const part of parts) {
+          for (const part of normalizedParts) {
             curDir = await curDir.getDirectoryHandle(part, { create: true });
           }
+
+          const uniqueFilename = await reserveUniqueBrowserDirFilename(
+            curDir,
+            folderKey,
+            outName,
+            dirUsedNames,
+          );
 
           if (didRepair && keepOriginalOnRepair) {
             const dot = uniqueFilename.lastIndexOf('.');
             const stem = dot > 0 ? uniqueFilename.slice(0, dot) : uniqueFilename;
             const ext = dot > 0 ? uniqueFilename.slice(dot) : '';
-            const origUniquePath = makeUniqueArchivePath(uniqueFolder, `${stem}_original${ext}`, usedPaths);
-            const origSlash = origUniquePath.lastIndexOf('/');
-            const origUniqueName = origSlash >= 0 ? origUniquePath.slice(origSlash + 1) : origUniquePath;
+            const origUniqueName = await reserveUniqueBrowserDirFilename(
+              curDir,
+              folderKey,
+              `${stem}_original${ext}`,
+              dirUsedNames,
+            );
             const origHandle = await curDir.getFileHandle(origUniqueName, { create: true });
             const origWritable = await origHandle.createWritable();
             await origWritable.write(untouchedPayload.slice().buffer);
@@ -746,20 +801,59 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
       }
 
       const zipBytes = createZipArchive(archiveFiles);
-      const blob = new Blob([zipBytes.slice().buffer], { type: 'application/zip' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `recovery_${archiveFiles.length}_files.zip`;
-      a.click();
-      URL.revokeObjectURL(url);
+      const defaultZipName = `recovery_${archiveFiles.length}_files.zip`;
+      let savedZipLabel = defaultZipName;
+
+      if (desktop?.saveBinaryFile) {
+        const zipSourcePaths = Array.from(
+          new Set(
+            [scannedDevicePath, ...filteredItems.map((i) => i.sourceRef?.devicePath)].filter(
+              (x): x is string => Boolean(x),
+            ),
+          ),
+        );
+        setUnverifiedPrompt(false);
+        const saveRes = await desktop.saveBinaryFile({
+          defaultName: defaultZipName,
+          title: 'Save Portable Recovery ZIP (Choose a Different Drive)',
+          filters: [
+            { name: 'ZIP Archive', extensions: ['zip'] },
+            { name: 'All Files', extensions: ['*'] },
+          ],
+          bytes: zipBytes,
+          sourcePaths: zipSourcePaths,
+          allowUnverifiedDestination,
+        });
+        if (saveRes.unverifiedDestination) {
+          setUnverifiedPrompt(true);
+        }
+        if (saveRes.error) {
+          setErrorMessage(saveRes.error);
+          setSaving(false);
+          return;
+        }
+        if (saveRes.canceled) {
+          setSaving(false);
+          return;
+        }
+        savedZipLabel = saveRes.filePath || defaultZipName;
+      } else {
+        const blob = new Blob([zipBytes.slice().buffer], { type: 'application/zip' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = defaultZipName;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+
       const extras: string[] = [];
       if (verifiedCount > 0) extras.push(`${verifiedCount} header CRC-verified`);
       if (partialCount > 0) extras.push(`${partialCount} with zero-filled bad sectors`);
       if (repairedCount > 0) extras.push(`${repairedCount} repaired`);
       if (originalKeptCount > 0) extras.push(`${originalKeptCount} untouched originals preserved`);
       setResultMessage(
-        `Saved ${archiveFiles.length} entry/entries into recovery_${archiveFiles.length}_files.zip${extras.length > 0 ? ` (${extras.join(', ')})` : ''}.`,
+        `Saved ${archiveFiles.length} entry/entries into ${savedZipLabel}${extras.length > 0 ? ` (${extras.join(', ')})` : ''}.`,
       );
     } catch (err) {
       if ((err as { name?: string })?.name !== 'AbortError') {
@@ -953,7 +1047,7 @@ export const RecoveryModal: React.FC<RecoveryModalProps> = ({
               </div>
             </div>
 
-            {repairedDiskBytes && !scannedDevicePath && (
+            {repairedDiskBytes && (
               <label className="flex items-center justify-between px-2 pt-1 text-[11px] text-slate-300 cursor-pointer">
                 <span>Include repaired partition table (.img)</span>
                 <input

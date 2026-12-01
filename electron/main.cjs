@@ -7,6 +7,7 @@ try {
 } catch {
   // Allows loading and unit-testing pure Node recovery functions outside Electron runtime
 }
+const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -126,12 +127,17 @@ function resolvePreferredFilenameCjs(filename, detectedExt) {
   return `${stem}.${cleanDetected}`;
 }
 
-function runPowerShellJson(script) {
+function runPowerShellJson(script, envPatch = null) {
   return new Promise((resolve) => {
     execFile(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', script],
-      { windowsHide: true, maxBuffer: 1024 * 1024, timeout: 15000 },
+      {
+        windowsHide: true,
+        maxBuffer: 1024 * 1024,
+        timeout: 15000,
+        env: envPatch ? { ...process.env, ...envPatch } : process.env,
+      },
       (err, stdout) => {
         if (err || !stdout || !stdout.trim()) {
           resolve([]);
@@ -3436,21 +3442,196 @@ async function finalizeNtfsMftMetadataAsync(mftRecords, dirMap, bitmapByVol, sca
   }
 }
 
+function findDeepestExistingAncestor(targetPath, pathApi = path.win32, lstatFn = fs.lstatSync) {
+  let cur = pathApi.resolve(String(targetPath));
+  const suffixParts = [];
+  for (;;) {
+    try {
+      lstatFn(cur);
+      return { ancestor: cur, suffixParts: suffixParts.reverse() };
+    } catch {
+      const parent = pathApi.dirname(cur);
+      if (!parent || parent === cur) {
+        return { ancestor: null, suffixParts: [] };
+      }
+      const base = pathApi.basename(cur);
+      if (base) suffixParts.push(base);
+      cur = parent;
+    }
+  }
+}
+
+function realpathNativeSafe(p) {
+  try {
+    return typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(p) : fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+function canonicalizePathWithRealpath(targetPath, pathApi = path, lstatFn = fs.lstatSync, realpathFn = realpathNativeSafe) {
+  const resolved = pathApi.resolve(String(targetPath));
+  const { ancestor, suffixParts } = findDeepestExistingAncestor(resolved, pathApi, lstatFn);
+  if (!ancestor) return resolved;
+  const realBase = realpathFn(ancestor);
+  return suffixParts.length > 0 ? pathApi.join(realBase, ...suffixParts) : realBase;
+}
+
+function hasReparsePointOnExistingSegments(targetPath, pathApi = path.win32, lstatFn = fs.lstatSync) {
+  const resolved = pathApi.resolve(String(targetPath));
+  const root = pathApi.parse(resolved).root;
+  const rel = resolved.slice(root.length);
+  const segs = rel.split(/[\\/]+/).filter(Boolean);
+  let cur = root;
+  for (const seg of segs) {
+    cur = pathApi.join(cur, seg);
+    try {
+      const st = lstatFn(cur);
+      if (st && typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) {
+        return true;
+      }
+    } catch {
+      break;
+    }
+  }
+  return false;
+}
+
+function getBackingDevicePaths(backing) {
+  if (!backing) return [];
+  const raw = [];
+  if (Array.isArray(backing.devicePaths)) {
+    for (const p of backing.devicePaths) {
+      if (typeof p === 'string' && p.trim()) raw.push(p.trim());
+    }
+  }
+  if (typeof backing.devicePath === 'string' && backing.devicePath.trim()) {
+    raw.push(backing.devicePath.trim());
+  }
+  return Array.from(new Set(raw.map((s) => s.toLowerCase())));
+}
+
 async function resolveBackingPhysicalDrive(winPath) {
-  if (process.platform !== 'win32' || !winPath || !/^[A-Za-z]:/.test(winPath)) return null;
-  const letter = winPath[0].toUpperCase();
-  const rows = await runPowerShellJson(
-    `Get-Partition -DriveLetter '${letter}' -ErrorAction SilentlyContinue | Select-Object DiskNumber,Offset,Size | ConvertTo-Json -Compress`,
-  );
-  if (!rows || rows.length === 0 || rows[0].DiskNumber === undefined) return null;
-  return {
-    driveLetter: `${letter}:`,
-    devicePath: `\\\\.\\PhysicalDrive${Number(rows[0].DiskNumber)}`,
-    volumeDevicePath: `\\\\.\\${letter}:`,
-    partOffset: Number(rows[0].Offset || 0),
-    partSize: Number(rows[0].Size || 0),
-    relPrefix: winPath.slice(2).replace(/^\\+/, ''),
-  };
+  if (process.platform !== 'win32' || !winPath || !String(winPath).trim()) return null;
+  const resolvedInput = path.win32.resolve(String(winPath));
+  const { ancestor } = findDeepestExistingAncestor(resolvedInput, path.win32, fs.lstatSync);
+  if (!ancestor) return null;
+
+  const reparsePoint = hasReparsePointOnExistingSegments(resolvedInput, path.win32, fs.lstatSync);
+  const probeTarget = realpathNativeSafe(ancestor);
+
+  const psScript = [
+    '$p = $env:TD_TARGET_PATH',
+    'if (-not $p) { exit 0 }',
+    '$code = @"',
+    'using System;',
+    'using System.Collections.Generic;',
+    'using System.Runtime.InteropServices;',
+    'using System.Text;',
+    'public static class TdVolExtentProbe {',
+    '  [StructLayout(LayoutKind.Sequential)]',
+    '  public struct DISK_EXTENT { public uint DiskNumber; public long StartingOffset; public long ExtentLength; }',
+    '  [StructLayout(LayoutKind.Sequential)]',
+    '  public struct VDE_HDR { public uint NumberOfDiskExtents; public DISK_EXTENT First; }',
+    '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+    '  public static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);',
+    '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+    '  public static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);',
+    '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+    '  public static extern bool GetVolumePathNameW(string lpszFileName, StringBuilder lpszVolumePathName, uint cchBufferLength);',
+    '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+    '  public static extern bool GetVolumeNameForVolumeMountPointW(string lpszVolumeMountPoint, StringBuilder lpszVolumeName, uint cchBufferLength);',
+    '  [DllImport("kernel32.dll", SetLastError = true)]',
+    '  public static extern bool DeviceIoControl(IntPtr hDevice, uint dwIoControlCode, IntPtr lpInBuffer, uint nInBufferSize, IntPtr lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);',
+    '  [DllImport("kernel32.dll", SetLastError = true)]',
+    '  public static extern bool CloseHandle(IntPtr hObject);',
+    '  public static string GetFinal(string p) {',
+    '    IntPtr h = CreateFileW(p, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);',
+    '    if (h == new IntPtr(-1)) return null;',
+    '    try {',
+    '      var sb = new StringBuilder(32768);',
+    '      uint n = GetFinalPathNameByHandleW(h, sb, 32767, 0);',
+    '      if (n == 0 || n >= 32767) return null;',
+    '      string s = sb.ToString();',
+    '      if (s.StartsWith("\\\\\\\\?\\\\UNC\\\\", StringComparison.OrdinalIgnoreCase)) return "\\\\\\\\" + s.Substring(8);',
+    '      if (s.StartsWith("\\\\\\\\?\\\\", StringComparison.Ordinal)) return s.Substring(4);',
+    '      return s;',
+    '    } finally { CloseHandle(h); }',
+    '  }',
+    '  public static string GetVolRoot(string p) {',
+    '    var sb = new StringBuilder(4096);',
+    '    return GetVolumePathNameW(p, sb, 4095) ? sb.ToString() : null;',
+    '  }',
+    '  public static string GetVolGuid(string root) {',
+    '    var sb = new StringBuilder(256);',
+    '    return GetVolumeNameForVolumeMountPointW(root, sb, 255) ? sb.ToString() : null;',
+    '  }',
+    '  public static int[] GetDisks(string volDev) {',
+    '    IntPtr h = CreateFileW(volDev, 0, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);',
+    '    if (h == new IntPtr(-1)) return null;',
+    '    try {',
+    '      int cap = 8192;',
+    '      IntPtr buf = Marshal.AllocHGlobal(cap);',
+    '      try {',
+    '        uint ret = 0;',
+    '        if (!DeviceIoControl(h, 0x00560000, IntPtr.Zero, 0, buf, (uint)cap, out ret, IntPtr.Zero)) return null;',
+    '        int count = Marshal.ReadInt32(buf, 0);',
+    '        if (count <= 0 || count > 256) return new int[0];',
+    '        int firstOff = Marshal.OffsetOf(typeof(VDE_HDR), "First").ToInt32();',
+    '        int step = Marshal.SizeOf(typeof(DISK_EXTENT));',
+    '        var list = new List<int>();',
+    '        for (int i = 0; i < count && firstOff + i * step + 4 <= (int)ret; i++) {',
+    '          int dn = Marshal.ReadInt32(buf, firstOff + i * step);',
+    '          if (!list.Contains(dn)) list.Add(dn);',
+    '        }',
+    '        return list.ToArray();',
+    '      } finally { Marshal.FreeHGlobal(buf); }',
+    '    } finally { CloseHandle(h); }',
+  '  }',
+    '}',
+    '"@',
+    'if (-not ("TdVolExtentProbe" -as [type])) { Add-Type -TypeDefinition $code -ErrorAction Stop }',
+    '$final = [TdVolExtentProbe]::GetFinal($p)',
+    'if (-not $final) { $final = $p }',
+    'if ($final.StartsWith("\\\\")) { exit 0 }',
+    '$volRoot = [TdVolExtentProbe]::GetVolRoot($final)',
+    'if (-not $volRoot) { exit 0 }',
+    '$volGuid = [TdVolExtentProbe]::GetVolGuid($volRoot)',
+    'if (-not $volGuid) { exit 0 }',
+    '$volDev = $volGuid.TrimEnd("\\").Replace("\\\\?\\", "\\\\.\\")',
+    '$disks = [TdVolExtentProbe]::GetDisks($volDev)',
+    'if ($null -eq $disks -or $disks.Count -eq 0) { exit 0 }',
+    '[PSCustomObject]@{ FinalPath = $final; VolumeRoot = $volRoot; VolumeGuid = $volGuid; DiskNumbers = @($disks) } | ConvertTo-Json -Compress',
+  ].join('\n');
+
+  const rows = await runPowerShellJson(psScript, { TD_TARGET_PATH: probeTarget });
+  const row = rows && rows[0];
+  const diskNumbers = Array.isArray(row?.DiskNumbers)
+    ? row.DiskNumbers.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0)
+    : Number.isInteger(Number(row?.DiskNumbers)) && Number(row?.DiskNumbers) >= 0
+      ? [Number(row.DiskNumbers)]
+      : [];
+
+  if (diskNumbers.length > 0) {
+    const devicePaths = Array.from(new Set(diskNumbers.map((n) => `\\\\.\\PhysicalDrive${n}`)));
+    const finalStr = typeof row.FinalPath === 'string' && row.FinalPath ? row.FinalPath : probeTarget;
+    const volRoot = typeof row.VolumeRoot === 'string' ? row.VolumeRoot : '';
+    const letterMatch = (volRoot || finalStr).match(/^([A-Za-z]):/);
+    const driveLetter = letterMatch ? `${letterMatch[1].toUpperCase()}:` : null;
+    const normGuid = typeof row.VolumeGuid === 'string' ? row.VolumeGuid.replace(/\\+$/, '').toLowerCase() : null;
+    return {
+      driveLetter,
+      devicePath: devicePaths[0],
+      devicePaths,
+      volumeDevicePath: driveLetter ? `\\\\.\\${driveLetter}` : normGuid,
+      volumeGuid: normGuid,
+      volumeRoot: volRoot || null,
+      finalPath: finalStr,
+      reparsePoint,
+    };
+  }
+
+  return null;
 }
 
 async function getVolLetterByGuidMap() {
@@ -4031,12 +4212,24 @@ function buildBitLockerUnlockSpec({ driveLetter, recoveryKey, password } = {}) {
   };
 }
 
+function sameExistingFileInode(pathA, pathB, lstatFn = fs.lstatSync) {
+  try {
+    const a = lstatFn(pathA);
+    const b = lstatFn(pathB);
+    return Boolean(a && b && a.isFile() && b.isFile() && a.dev === b.dev && a.ino === b.ino && a.ino !== 0);
+  } catch {
+    return false;
+  }
+}
+
 async function checkSameSourcePaths({
   targetPath,
   sourcePaths = [],
   resolveBackingDriveFn = resolveBackingPhysicalDrive,
   allowUnverifiedDestination = false,
   platform = process.platform,
+  lstatFn = fs.lstatSync,
+  realpathFn = realpathNativeSafe,
 } = {}) {
   if (!targetPath || !String(targetPath).trim()) {
     return { blocked: false };
@@ -4044,6 +4237,11 @@ async function checkSameSourcePaths({
   const pathApi = platform === 'win32' ? path.win32 : path;
   const resolvedTarget = pathApi.resolve(String(targetPath));
   const resolvedTargetLower = resolvedTarget.toLowerCase();
+  const targetCanon =
+    platform === process.platform
+      ? canonicalizePathWithRealpath(resolvedTarget, pathApi, lstatFn, realpathFn)
+      : resolvedTarget;
+  const targetCanonLower = targetCanon.toLowerCase();
   const targetDriveMatch = resolvedTarget.match(/^([A-Za-z]:)(?:\\|$)/);
   const targetDriveLetter = targetDriveMatch ? targetDriveMatch[1].toUpperCase() : null;
 
@@ -4091,17 +4289,34 @@ async function checkSameSourcePaths({
         }
         const destBacking = await getDestBacking();
         if (
-          srcBacking?.devicePath &&
-          destBacking?.devicePath &&
-          srcBacking.devicePath.toLowerCase() === destBacking.devicePath.toLowerCase()
+          srcBacking?.volumeGuid &&
+          destBacking?.volumeGuid &&
+          srcBacking.volumeGuid.toLowerCase() === destBacking.volumeGuid.toLowerCase()
         ) {
           return {
             blocked: true,
             sourcePath: src,
-            reason: `Safety block: "${targetPath}" is on the same physical disk (${srcBacking.devicePath}) as scanned volume ${srcVolPrefix}. Choose a separate physical drive.`,
+            reason: `Safety block: "${targetPath}" resolves to the same volume (${srcVolPrefix}) being recovered. Choose a separate physical drive.`,
           };
         }
-        if ((!destBacking || !srcBacking) && !allowUnverifiedDestination) {
+        if (destBacking?.driveLetter && destBacking.driveLetter.toUpperCase() === srcVolPrefix) {
+          return {
+            blocked: true,
+            sourcePath: src,
+            reason: `Safety block: "${targetPath}" resolves back onto the same volume (${srcVolPrefix}) being recovered.`,
+          };
+        }
+        const srcDisks = getBackingDevicePaths(srcBacking);
+        const destDisks = getBackingDevicePaths(destBacking);
+        const sharedDisk = srcDisks.find((d) => destDisks.includes(d));
+        if (sharedDisk) {
+          return {
+            blocked: true,
+            sourcePath: src,
+            reason: `Safety block: "${targetPath}" is backed by the same physical disk (${sharedDisk}) as scanned volume ${srcVolPrefix}. Choose a separate physical drive.`,
+          };
+        }
+        if ((srcDisks.length === 0 || destDisks.length === 0) && !allowUnverifiedDestination) {
           return {
             blocked: true,
             unverified: true,
@@ -4116,14 +4331,15 @@ async function checkSameSourcePaths({
     if (/^\\\\\.\\PhysicalDrive\d+$/i.test(src)) {
       if (platform === 'win32') {
         const destBacking = await getDestBacking();
-        if (destBacking && destBacking.devicePath && destBacking.devicePath.toLowerCase() === src.toLowerCase()) {
+        const destDisks = getBackingDevicePaths(destBacking);
+        if (destDisks.includes(src.toLowerCase())) {
           return {
             blocked: true,
             sourcePath: src,
-            reason: `Safety block: "${targetPath}" resides on the same physical disk (${src}) being recovered. Choose a different drive to prevent overwriting deleted clusters.`,
+            reason: `Safety block: "${targetPath}" is backed by the same physical disk (${src}) being recovered. Choose a different drive to prevent overwriting deleted clusters.`,
           };
         }
-        if (!destBacking && !allowUnverifiedDestination) {
+        if (destDisks.length === 0 && !allowUnverifiedDestination) {
           return {
             blocked: true,
             unverified: true,
@@ -4135,22 +4351,46 @@ async function checkSameSourcePaths({
       continue;
     }
 
-    // Standard file/image/folder path check
+    // Standard file/image/folder path check (including junctions, symlinks, and hard links)
     try {
       const resolvedSrc = pathApi.resolve(src);
       const resolvedSrcLower = resolvedSrc.toLowerCase();
-      if (resolvedTargetLower === resolvedSrcLower || resolvedTargetLower.startsWith(resolvedSrcLower + pathApi.sep)) {
+      const srcCanon =
+        platform === process.platform
+          ? canonicalizePathWithRealpath(resolvedSrc, pathApi, lstatFn, realpathFn)
+          : resolvedSrc;
+      const srcCanonLower = srcCanon.toLowerCase();
+
+      const destBacking = platform === 'win32' ? await getDestBacking() : null;
+      const finalDestLower =
+        typeof destBacking?.finalPath === 'string' && destBacking.finalPath
+          ? pathApi.resolve(destBacking.finalPath).toLowerCase()
+          : null;
+
+      const candidateTargets = [resolvedTargetLower, targetCanonLower, finalDestLower].filter(Boolean);
+      const candidateSources = [resolvedSrcLower, srcCanonLower];
+      for (const t of candidateTargets) {
+        for (const s of candidateSources) {
+          if (t === s || t.startsWith(s + pathApi.sep)) {
+            return {
+              blocked: true,
+              sourcePath: src,
+              reason: `Safety block: "${targetPath}" matches or sits inside active source "${src}".`,
+            };
+          }
+        }
+      }
+
+      if (
+        platform === process.platform &&
+        (sameExistingFileInode(resolvedTarget, resolvedSrc, lstatFn) ||
+          sameExistingFileInode(targetCanon, srcCanon, lstatFn))
+      ) {
         return {
           blocked: true,
           sourcePath: src,
-          reason: `Safety block: "${targetPath}" matches or sits inside active source "${src}".`,
+          reason: `Safety block: "${targetPath}" is a hard link to active source "${src}".`,
         };
-      }
-      if (targetDriveLetter && /^[A-Za-z]:/i.test(resolvedSrc)) {
-        const srcLetter = resolvedSrc.slice(0, 2).toUpperCase();
-        // If writing inside same folder as a disk image when recovering to parent dir, check same drive if requested?
-        // For raw disk images (.img/.dd/.raw) block overwriting the image itself; for same-volume warning UI handles volume letter.
-        void srcLetter;
       }
     } catch {
       // ignore unresolvable source strings
@@ -4578,7 +4818,8 @@ if (app && typeof app.whenReady === 'function') {
           .toLowerCase()
           .replace(/[^a-z0-9]/g, '')
           .slice(0, 12) || 'bin';
-      const tmpBase = path.join(os.tmpdir(), `td_med_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+      const opToken = crypto.randomBytes(6).toString('hex');
+      const tmpBase = path.join(os.tmpdir(), `td_med_${process.pid}_${opToken}`);
       const tmpSrc = `${tmpBase}.src.${ext}`;
       const tmpStruct = `${tmpBase}.struct.${ext}`;
       const tmpOut = `${tmpBase}.out.${ext}`;
@@ -4591,7 +4832,7 @@ if (app && typeof app.whenReady === 'function') {
       };
 
       // Guard temp directory & dialog saves against overwriting the same scanned source drive
-      const sourceList = [params.devicePath, params.filePath].filter(Boolean);
+      const sourceList = [params.scannedDevicePath, params.devicePath, params.filePath].filter(Boolean);
       const tmpGuard = await checkSameSourcePaths({
         targetPath: tmpSrc,
         sourcePaths: sourceList,
@@ -4620,7 +4861,7 @@ if (app && typeof app.whenReady === 'function') {
               note: `Short memory payload (${params.buffer.length} of ${declaredSize} B).`,
             };
           }
-          fs.writeFileSync(tmpSrc, Buffer.from(params.buffer));
+          fs.writeFileSync(tmpSrc, Buffer.from(params.buffer), { flag: 'wx' });
         } else if (params.filePath && fs.existsSync(params.filePath)) {
           workPath = params.filePath;
         } else if (params.sourceKind === 'native-tsk' && params.devicePath && params.tskInode) {
@@ -4663,7 +4904,7 @@ if (app && typeof app.whenReady === 'function') {
               note: `Incomplete extent run list (${expectedTotal} of ${declaredSize} B).`,
             };
           }
-          const dstFd = fs.openSync(tmpSrc, 'w');
+          const dstFd = fs.openSync(tmpSrc, 'wx');
           const copyChunk = Buffer.allocUnsafe(4 * 1024 * 1024);
           const zeroChunk = Buffer.alloc(1024 * 1024);
           let totalCopied = 0;
@@ -5662,6 +5903,8 @@ if (app && typeof app.whenReady === 'function') {
         targetRoot,
         items,
         keepOriginalOnRepair: Boolean(keepOriginalOnRepair),
+        sourcePaths: allSourcePaths,
+        allowUnverifiedDestination: Boolean(allowUnverifiedDestination),
       });
     });
 
@@ -6433,9 +6676,11 @@ async function applyStructuralRepairOnPartialFile({
   correctedName,
   effectiveExt,
   backupUntouchedBeforeRepair,
+  opToken,
 }) {
   let didRepair = false;
   let pendingOrigBackup = null;
+  const tok = opToken || crypto.randomBytes(4).toString('hex');
   if (effectiveExt === 'jpg' || effectiveExt === 'jpeg') {
     if (fs.statSync(partialPath).size <= 64 * 1024 * 1024) {
       const jRes = repairJpegBufferCjs(fs.readFileSync(partialPath));
@@ -6454,7 +6699,7 @@ async function applyStructuralRepairOnPartialFile({
     }
   } else if (['mp4', 'mov', 'm4v', '3gp', 'mkv', 'avi'].includes(effectiveExt)) {
     if (['mp4', 'mov', 'm4v', '3gp'].includes(effectiveExt)) {
-      const streamTmp = `${partialPath}.moov.${effectiveExt}`;
+      const streamTmp = `${partialPath}.${tok}.moov.${effectiveExt}`;
       const sRes = repairMp4StreamingFileCjs(partialPath, streamTmp);
       if (sRes && sRes.ok && fs.existsSync(streamTmp)) {
         pendingOrigBackup = backupUntouchedBeforeRepair(partialPath, destDir, correctedName);
@@ -6473,7 +6718,7 @@ async function applyStructuralRepairOnPartialFile({
       }
     }
     if (!didRepair && getEngineCapabilitiesSync().ffmpeg) {
-      const remuxTmp = `${partialPath}.remux.${effectiveExt}`;
+      const remuxTmp = `${partialPath}.${tok}.remux.${effectiveExt}`;
       const ffRes = await ffmpegRepairVideoFile(partialPath, remuxTmp, {
         extension: effectiveExt,
         allowTranscode: true,
@@ -6501,7 +6746,118 @@ async function applyStructuralRepairOnPartialFile({
   return { didRepair, pendingOrigBackup };
 }
 
-async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true }) {
+function copyFileToUniqueExclusiveSync(srcPath, dir, rawFilename) {
+  const ext = path.extname(rawFilename);
+  const stem = ext ? rawFilename.slice(0, -ext.length) : rawFilename;
+  for (let idx = 1; idx <= 10000; idx++) {
+    const candidateName = idx === 1 ? rawFilename : `${stem}_${idx}${ext}`;
+    const candidatePath = path.join(dir, candidateName);
+    let reservedFd;
+    try {
+      reservedFd = fs.openSync(candidatePath, 'wx');
+    } catch (err) {
+      if (err && err.code === 'EEXIST') continue;
+      throw err;
+    }
+    try {
+      const inFd = fs.openSync(srcPath, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(1024 * 1024);
+        let pos = 0;
+        for (;;) {
+          const n = fs.readSync(inFd, buf, 0, buf.length, pos);
+          if (n <= 0) break;
+          fs.writeSync(reservedFd, buf, 0, n);
+          pos += n;
+        }
+      } finally {
+        fs.closeSync(inFd);
+      }
+    } finally {
+      fs.closeSync(reservedFd);
+    }
+    return candidatePath;
+  }
+  throw new Error(`Could not allocate unique destination filename for "${rawFilename}".`);
+}
+
+function commitStageNoReplaceSync(stagePath, dir, rawFilename) {
+  const ext = path.extname(rawFilename);
+  const stem = ext ? rawFilename.slice(0, -ext.length) : rawFilename;
+  for (let idx = 1; idx <= 10000; idx++) {
+    const candidateName = idx === 1 ? rawFilename : `${stem}_${idx}${ext}`;
+    const candidatePath = path.join(dir, candidateName);
+    if (fs.existsSync(candidatePath)) continue;
+    try {
+      fs.linkSync(stagePath, candidatePath);
+      try { fs.unlinkSync(stagePath); } catch { /* ignore */ }
+      return candidatePath;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') continue;
+      if (err && ['EXDEV', 'EPERM', 'ENOTSUP', 'EINVAL', 'ENOSYS', 'ERR_FS_EISDIR'].includes(err.code)) {
+        const committed = copyFileToUniqueExclusiveSync(stagePath, dir, rawFilename);
+        try { fs.unlinkSync(stagePath); } catch { /* ignore */ }
+        return committed;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`Could not allocate unique destination filename for "${rawFilename}".`);
+}
+
+function writeTextFileUniqueExclusiveSync(dir, rawFilename, content) {
+  const ext = path.extname(rawFilename);
+  const stem = ext ? rawFilename.slice(0, -ext.length) : rawFilename;
+  for (let idx = 1; idx <= 10000; idx++) {
+    const candidateName = idx === 1 ? rawFilename : `${stem}_${idx}${ext}`;
+    const candidatePath = path.join(dir, candidateName);
+    try {
+      fs.writeFileSync(candidatePath, content, { encoding: 'utf8', flag: 'wx' });
+      return candidatePath;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') continue;
+      throw err;
+    }
+  }
+  return undefined;
+}
+
+async function recoverFilesImpl({
+  targetRoot,
+  items,
+  keepOriginalOnRepair = true,
+  sourcePaths = [],
+  allowUnverifiedDestination = false,
+  resolveBackingDriveFn = resolveBackingPhysicalDrive,
+}) {
+  const effectiveSourcePaths = Array.from(
+    new Set([
+      ...(Array.isArray(sourcePaths) ? sourcePaths : []),
+      ...items.map((i) => i?.devicePath).filter(Boolean),
+    ]),
+  );
+
+  if (effectiveSourcePaths.length > 0) {
+    const rootGuard = await checkSameSourcePaths({
+      targetPath: targetRoot,
+      sourcePaths: effectiveSourcePaths,
+      allowUnverifiedDestination: Boolean(allowUnverifiedDestination),
+      resolveBackingDriveFn,
+    });
+    if (rootGuard.blocked) {
+      return {
+        canceled: false,
+        savedCount: 0,
+        verifiedCount: 0,
+        partialCount: 0,
+        destinationDir: targetRoot,
+        repairedCount: 0,
+        unverifiedDestination: Boolean(rootGuard.unverified),
+        error: rootGuard.reason,
+      };
+    }
+  }
+
   const totalRequested = items.reduce((s, i) => s + (i.size || 0), 0);
   if (typeof fs.statfsSync === 'function') {
     try {
@@ -6525,6 +6881,8 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
 
   const copyBuf = Buffer.allocUnsafe(4 * 1024 * 1024);
   const zeroBuf = Buffer.alloc(1024 * 1024);
+  const opToken = `${process.pid}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  let stageSeq = 0;
   let savedCount = 0;
   let verifiedCount = 0;
   let partialCount = 0;
@@ -6535,18 +6893,111 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
   const reportLines = [];
   const createdDirs = new Set();
   const resolvedRoot = path.resolve(targetRoot);
+  if (!fs.existsSync(resolvedRoot)) {
+    fs.mkdirSync(resolvedRoot, { recursive: true });
+    createdDirs.add(resolvedRoot);
+  }
+  const rootRealPath = realpathNativeSafe(resolvedRoot);
+  const verifiedSubdirs = new Map();
 
-  const resolveUniqueDestPath = (dir, rawFilename) => {
-    let candidate = path.join(dir, rawFilename);
-    if (!fs.existsSync(candidate)) return candidate;
-    const ext = path.extname(rawFilename);
-    const stem = ext ? rawFilename.slice(0, -ext.length) : rawFilename;
-    let idx = 2;
-    while (fs.existsSync(candidate) && idx < 10000) {
-      candidate = path.join(dir, `${stem}_${idx}${ext}`);
-      idx++;
+  const normalizeComparePath = (p) =>
+    process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+  const rootRealCmp = normalizeComparePath(rootRealPath);
+
+  const ensureSafeDestDir = async (destDir) => {
+    if (verifiedSubdirs.has(destDir)) {
+      return verifiedSubdirs.get(destDir);
     }
-    return candidate;
+    const rel = path.relative(resolvedRoot, destDir);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      const errRes = { ok: false, reason: 'Blocked invalid destination folder path.' };
+      verifiedSubdirs.set(destDir, errRes);
+      return errRes;
+    }
+    const segs = rel ? rel.split(path.sep).filter(Boolean) : [];
+    let cur = resolvedRoot;
+    try {
+      const rootStat = fs.lstatSync(resolvedRoot);
+      if (rootStat.isSymbolicLink()) {
+        const errRes = { ok: false, reason: 'Blocked symbolic link or junction at destination root.' };
+        verifiedSubdirs.set(destDir, errRes);
+        return errRes;
+      }
+      for (const seg of segs) {
+        cur = path.join(cur, seg);
+        let st = null;
+        try {
+          st = fs.lstatSync(cur);
+        } catch {
+          st = null;
+        }
+        if (st) {
+          if (st.isSymbolicLink()) {
+            const errRes = { ok: false, reason: `Blocked symbolic link or junction in destination folder "${cur}".` };
+            verifiedSubdirs.set(destDir, errRes);
+            return errRes;
+          }
+          if (!st.isDirectory()) {
+            const errRes = { ok: false, reason: `Destination folder component "${cur}" is an existing non-directory.` };
+            verifiedSubdirs.set(destDir, errRes);
+            return errRes;
+          }
+          const segRealCmp = normalizeComparePath(realpathNativeSafe(cur));
+          if (segRealCmp !== rootRealCmp && !segRealCmp.startsWith(rootRealCmp + path.sep)) {
+            const errRes = { ok: false, reason: `Blocked destination subfolder "${cur}" escaping root directory.` };
+            verifiedSubdirs.set(destDir, errRes);
+            return errRes;
+          }
+        } else {
+          fs.mkdirSync(cur);
+          createdDirs.add(cur);
+        }
+      }
+      if (effectiveSourcePaths.length > 0 && segs.length > 0) {
+        const dirGuard = await checkSameSourcePaths({
+          targetPath: destDir,
+          sourcePaths: effectiveSourcePaths,
+          allowUnverifiedDestination: Boolean(allowUnverifiedDestination),
+          resolveBackingDriveFn,
+        });
+        if (dirGuard.blocked) {
+          const errRes = { ok: false, reason: dirGuard.reason };
+          verifiedSubdirs.set(destDir, errRes);
+          return errRes;
+        }
+      }
+      const okRes = { ok: true };
+      verifiedSubdirs.set(destDir, okRes);
+      return okRes;
+    } catch (err) {
+      const errRes = { ok: false, reason: err?.message || 'Failed to prepare verified destination folder.' };
+      verifiedSubdirs.set(destDir, errRes);
+      return errRes;
+    }
+  };
+
+  const reserveExclusiveStage = (dir) => {
+    for (let attempt = 0; attempt < 32; attempt++) {
+      stageSeq += 1;
+      const stagePath = path.join(dir, `.td_stage_${opToken}_${stageSeq}.tmp`);
+      try {
+        const fd = fs.openSync(stagePath, 'wx');
+        return { stagePath, fd };
+      } catch (err) {
+        if (err && err.code === 'EEXIST') continue;
+        throw err;
+      }
+    }
+    throw new Error('Could not create exclusive staging file.');
+  };
+
+  const reserveExclusiveStagePathOnly = (dir) => {
+    for (let attempt = 0; attempt < 32; attempt++) {
+      stageSeq += 1;
+      const stagePath = path.join(dir, `.td_stage_${opToken}_${stageSeq}.tmp`);
+      if (!fs.existsSync(stagePath)) return stagePath;
+    }
+    throw new Error('Could not allocate exclusive staging path.');
   };
 
   const applyValidMtime = (targetPath, modifiedAtMs) => {
@@ -6560,13 +7011,11 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
     }
   };
 
-  const backupUntouchedBeforeRepair = (partialPath, destDir, correctedName) => {
-    if (!keepOriginalOnRepair || !fs.existsSync(partialPath)) return null;
+  const backupUntouchedBeforeRepair = (stagePath, destDir, correctedName) => {
+    if (!keepOriginalOnRepair || !fs.existsSync(stagePath)) return null;
     const ext = path.extname(correctedName);
     const stem = ext ? correctedName.slice(0, -ext.length) : correctedName;
-    const origDest = resolveUniqueDestPath(destDir, `${stem}_original${ext}`);
-    fs.copyFileSync(partialPath, origDest);
-    return origDest;
+    return copyFileToUniqueExclusiveSync(stagePath, destDir, `${stem}_original${ext}`);
   };
 
   for (const item of items) {
@@ -6581,28 +7030,34 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
       failures.push({ filename: item.filename, reason: 'Blocked invalid destination folder path.' });
       continue;
     }
-    if (!fs.existsSync(destDir)) {
-      fs.mkdirSync(destDir, { recursive: true });
-      createdDirs.add(destDir);
+    const dirCheck = await ensureSafeDestDir(destDir);
+    if (!dirCheck.ok) {
+      failures.push({ filename: item.filename, reason: dirCheck.reason });
+      continue;
     }
 
     const rawCleanName = sanitizeWinFilename(item.filename);
     let correctedName = resolvePreferredFilenameCjs(rawCleanName, item.extension);
-    let destPath = resolveUniqueDestPath(destDir, correctedName);
-    if (!path.resolve(destPath).startsWith(destDir + path.sep)) {
+    const lexicalCandidate = path.join(destDir, correctedName);
+    if (!path.resolve(lexicalCandidate).startsWith(destDir + path.sep)) {
       failures.push({ filename: item.filename, reason: 'Blocked invalid destination filename.' });
       continue;
     }
 
-    if (item.devicePath && path.resolve(item.devicePath).toLowerCase() === path.resolve(destPath).toLowerCase()) {
+    if (
+      item.devicePath &&
+      normalizeComparePath(realpathNativeSafe(item.devicePath)) ===
+        normalizeComparePath(realpathNativeSafe(lexicalCandidate))
+    ) {
       failures.push({ filename: item.filename, reason: 'Skipped to prevent overwriting active source file.' });
       continue;
     }
 
-    const partialPath = `${destPath}.partial`;
-
     if (item.sourceKind === 'memory' && item.memoryBytes) {
       let pendingOrigBackup = null;
+      let stagePath = null;
+      let stageFd;
+      let committed = false;
       try {
         const memBuf = Buffer.from(item.memoryBytes);
         const expectedMemSize = Number.isFinite(Number(item.size)) ? Math.max(0, Math.floor(Number(item.size))) : 0;
@@ -6622,7 +7077,6 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
         const magicExt = detectMagicExtFromHeadCjs(memBuf);
         if (magicExt) {
           correctedName = resolvePreferredFilenameCjs(correctedName, magicExt);
-          destPath = resolveUniqueDestPath(destDir, correctedName);
         }
         let crcStatus = 'SIZE_OK_NO_CRC';
         if (item.discoveryCrc32 !== undefined && item.discoveryCrc32 !== null) {
@@ -6638,17 +7092,24 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
           verifiedCount++;
           crcStatus = `HEAD64K_CRC_MATCH:${liveCrc.toString(16).padStart(8, '0')}`;
         }
-        fs.writeFileSync(partialPath, memBuf);
+        const staged = reserveExclusiveStage(destDir);
+        stagePath = staged.stagePath;
+        stageFd = staged.fd;
+        fs.writeSync(stageFd, memBuf, 0, memBuf.length);
+        fs.closeSync(stageFd);
+        stageFd = undefined;
+
         let didRepair = false;
         if (item.repairIfTruncated) {
           const effectiveExt =
             path.extname(correctedName).replace(/^\./, '').toLowerCase() || String(item.extension || '').toLowerCase();
           const repRes = await applyStructuralRepairOnPartialFile({
-            partialPath,
+            partialPath: stagePath,
             destDir,
             correctedName,
             effectiveExt,
             backupUntouchedBeforeRepair,
+            opToken,
           });
           didRepair = repRes.didRepair;
           pendingOrigBackup = repRes.pendingOrigBackup;
@@ -6660,8 +7121,10 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
             }
           }
         }
-        applyValidMtime(partialPath, item.modifiedAtMs);
-        fs.renameSync(partialPath, destPath);
+        applyValidMtime(stagePath, item.modifiedAtMs);
+        const destPath = commitStageNoReplaceSync(stagePath, destDir, correctedName);
+        committed = true;
+        applyValidMtime(destPath, item.modifiedAtMs);
         savedCount++;
         const finalSize = fs.statSync(destPath).size;
         if (item.sizeEstimated) estimatedSizeCount++;
@@ -6674,13 +7137,19 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
         ]
           .filter(Boolean)
           .join(';');
-        reportLines.push(`${rowStatus}\t${finalSize}\t${crcStatus}${rawFlags ? `;${rawFlags}` : ''}\t${correctedName}\t${destPath}`);
+        reportLines.push(`${rowStatus}\t${finalSize}\t${crcStatus}${rawFlags ? `;${rawFlags}` : ''}\t${path.basename(destPath)}\t${destPath}`);
       } catch (err) {
         if (pendingOrigBackup) {
           try { if (fs.existsSync(pendingOrigBackup)) fs.unlinkSync(pendingOrigBackup); } catch { /* ignore */ }
         }
-        try { if (fs.existsSync(partialPath)) fs.unlinkSync(partialPath); } catch { /* ignore */ }
         failures.push({ filename: item.filename, reason: err?.message || 'Memory write failed' });
+      } finally {
+        if (stageFd !== undefined) {
+          try { fs.closeSync(stageFd); } catch { /* ignore */ }
+        }
+        if (!committed && stagePath) {
+          try { if (fs.existsSync(stagePath)) fs.unlinkSync(stagePath); } catch { /* ignore */ }
+        }
       }
       continue;
     }
@@ -6691,28 +7160,26 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
     }
 
     if (item.sourceKind === 'native-tsk' && item.tskInode) {
+      let stagePath = null;
+      let committed = false;
       try {
+        stagePath = reserveExclusiveStagePathOnly(destDir);
         const expectedSize = Number.isFinite(Number(item.size)) ? Math.max(0, Math.floor(Number(item.size))) : 0;
         const effSec = resolveDeviceSectorSize(item.devicePath, item.sectorSize);
         const tskRes = await extractTskInodeToFile(
           item.devicePath,
           item.tskOffset || 0,
           item.tskInode,
-          partialPath,
+          stagePath,
           expectedSize,
           effSec,
         );
         if (!tskRes.ok || tskRes.bytesWritten <= 0) {
-          try {
-            if (fs.existsSync(partialPath)) fs.unlinkSync(partialPath);
-          } catch {
-            // ignore cleanup
-          }
           failures.push({ filename: item.filename, reason: tskRes.error || 'Sleuth Kit icat returned 0 bytes' });
           continue;
         }
         let crcStatus = 'SIZE_OK_NO_CRC';
-        const headFd = fs.openSync(partialPath, 'r');
+        const headFd = fs.openSync(stagePath, 'r');
         try {
           const headBuf = Buffer.allocUnsafe(Math.min(65536, tskRes.bytesWritten));
           const hRead = fs.readSync(headFd, headBuf, 0, headBuf.length, 0);
@@ -6720,7 +7187,6 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
           if (item.discoveryCrc32 !== undefined && item.discoveryCrc32 !== null) {
             const liveCrc = computeCrc32Cjs(headSlice, 65536);
             if (liveCrc !== item.discoveryCrc32) {
-              try { if (fs.existsSync(partialPath)) fs.unlinkSync(partialPath); } catch { /* ignore */ }
               failures.push({
                 filename: correctedName,
                 reason: 'Discovery 64 KiB header CRC-32 mismatch during Sleuth Kit extraction.',
@@ -6733,18 +7199,22 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
           const magicExt = detectMagicExtFromHeadCjs(headSlice);
           if (magicExt) {
             correctedName = resolvePreferredFilenameCjs(correctedName, magicExt);
-            destPath = resolveUniqueDestPath(destDir, correctedName);
           }
         } finally {
           fs.closeSync(headFd);
         }
-        applyValidMtime(partialPath, item.modifiedAtMs);
-        fs.renameSync(partialPath, destPath);
+        applyValidMtime(stagePath, item.modifiedAtMs);
+        const destPath = commitStageNoReplaceSync(stagePath, destDir, correctedName);
+        committed = true;
+        applyValidMtime(destPath, item.modifiedAtMs);
         savedCount++;
-        reportLines.push(`OK(TSK)\t${tskRes.bytesWritten}\t${crcStatus};INODE:${item.tskInode}\t${correctedName}\t${destPath}`);
+        reportLines.push(`OK(TSK)\t${tskRes.bytesWritten}\t${crcStatus};INODE:${item.tskInode}\t${path.basename(destPath)}\t${destPath}`);
       } catch (err) {
-        try { if (fs.existsSync(partialPath)) fs.unlinkSync(partialPath); } catch { /* ignore */ }
         failures.push({ filename: item.filename, reason: err?.message || 'TSK extraction failed' });
+      } finally {
+        if (!committed && stagePath) {
+          try { if (fs.existsSync(stagePath)) fs.unlinkSync(stagePath); } catch { /* ignore */ }
+        }
       }
       continue;
     }
@@ -6769,11 +7239,14 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
 
     let srcFd;
     let dstFd;
+    let stagePath = null;
     let committed = false;
     let pendingOrigBackup = null;
     try {
       srcFd = fs.openSync(item.devicePath, 'r');
-      dstFd = fs.openSync(partialPath, 'w');
+      const staged = reserveExclusiveStage(destDir);
+      stagePath = staged.stagePath;
+      dstFd = staged.fd;
       const sectorSize =
         Number(item.sectorSize) > 0
           ? normalizeSectorSize(Number(item.sectorSize))
@@ -6834,10 +7307,10 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
           if (fs.existsSync(liveWinPath)) {
             fs.closeSync(dstFd);
             dstFd = undefined;
-            fs.copyFileSync(liveWinPath, partialPath);
+            fs.copyFileSync(liveWinPath, stagePath);
             copiedViaLiveOs = true;
-            totalWritten = fs.statSync(partialPath).size;
-            const liveHeadFd = fs.openSync(partialPath, 'r');
+            totalWritten = fs.statSync(stagePath).size;
+            const liveHeadFd = fs.openSync(stagePath, 'r');
             try {
               const lh = Buffer.allocUnsafe(Math.min(65536, totalWritten));
               const lr = fs.readSync(liveHeadFd, lh, 0, lh.length, 0);
@@ -6847,7 +7320,14 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
             }
           }
         } catch {
-          if (dstFd === undefined) dstFd = fs.openSync(partialPath, 'w');
+          if (dstFd === undefined) {
+            try {
+              dstFd = fs.openSync(stagePath, 'r+');
+              fs.ftruncateSync(dstFd, 0);
+            } catch {
+              // ignore
+            }
+          }
           totalWritten = 0;
           headChunks.length = 0;
         }
@@ -6901,7 +7381,6 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
         const nextName = resolvePreferredFilenameCjs(correctedName, magicExt);
         if (nextName !== correctedName) {
           correctedName = nextName;
-          destPath = resolveUniqueDestPath(destDir, correctedName);
         }
       }
 
@@ -6955,11 +7434,12 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
         const effectiveExt =
           path.extname(correctedName).replace(/^\./, '').toLowerCase() || String(item.extension || '').toLowerCase();
         const repRes = await applyStructuralRepairOnPartialFile({
-          partialPath,
+          partialPath: stagePath,
           destDir,
           correctedName,
           effectiveExt,
           backupUntouchedBeforeRepair,
+          opToken,
         });
         didRepair = repRes.didRepair;
         pendingOrigBackup = repRes.pendingOrigBackup;
@@ -6973,9 +7453,10 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
         }
       }
 
-      applyValidMtime(partialPath, item.modifiedAtMs);
-      fs.renameSync(partialPath, destPath);
+      applyValidMtime(stagePath, item.modifiedAtMs);
+      const destPath = commitStageNoReplaceSync(stagePath, destDir, correctedName);
       committed = true;
+      applyValidMtime(destPath, item.modifiedAtMs);
       savedCount++;
       const finalSize = fs.statSync(destPath).size;
       if (item.sizeEstimated) estimatedSizeCount++;
@@ -6999,7 +7480,7 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
         .filter(Boolean)
         .join(';');
       reportLines.push(
-        `${rowStatus}\t${finalSize}\t${crcStatus}${extraFlags ? `;${extraFlags}` : ''}\t${correctedName}\t${destPath}`,
+        `${rowStatus}\t${finalSize}\t${crcStatus}${extraFlags ? `;${extraFlags}` : ''}\t${path.basename(destPath)}\t${destPath}`,
       );
       await new Promise((r) => setImmediate(r));
     } catch (err) {
@@ -7015,10 +7496,12 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
         if (dstFd !== undefined) {
           try { fs.closeSync(dstFd); } catch { /* ignore */ }
         }
-        try {
-          if (fs.existsSync(partialPath)) fs.unlinkSync(partialPath);
-        } catch {
-          // ignore cleanup failure
+        if (stagePath) {
+          try {
+            if (fs.existsSync(stagePath)) fs.unlinkSync(stagePath);
+          } catch {
+            // ignore cleanup failure
+          }
         }
       }
     }
@@ -7026,7 +7509,6 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
 
   let reportPath;
   if (savedCount > 0 || failures.length > 0) {
-    reportPath = path.join(targetRoot, 'Recovery-Audit-Report.txt');
     const header = [
       'Disk & Partition Recovery Explorer — Audit Report',
       `Generated: ${new Date().toISOString()}`,
@@ -7041,7 +7523,7 @@ async function recoverFilesImpl({ targetRoot, items, keepOriginalOnRepair = true
       for (const f of failures) header.push(`- ${f.filename}: ${f.reason}`);
     }
     try {
-      fs.writeFileSync(reportPath, header.join(os.EOL), 'utf8');
+      reportPath = writeTextFileUniqueExclusiveSync(resolvedRoot, 'Recovery-Audit-Report.txt', header.join(os.EOL));
     } catch {
       reportPath = undefined;
     }

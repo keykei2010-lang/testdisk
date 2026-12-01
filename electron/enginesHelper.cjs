@@ -385,7 +385,7 @@ function extractTskInodeToFile(devicePath, partOffsetBytes, inode, destPath, exp
     if (sectorOffset > 0) args.push('-o', String(sectorOffset));
     args.push('-r', devicePath, String(inode));
 
-    const outStream = fs.createWriteStream(destPath);
+    const outStream = fs.createWriteStream(destPath, { flags: 'wx' });
     const child = spawn(icat, args, { windowsHide: true });
     let bytesWritten = 0;
     let errText = '';
@@ -709,90 +709,82 @@ async function runFidentifyPaths(filePaths) {
 }
 
 /**
+ * Helper to feed bounded input buffer to a spawned media tool via stdin (`pipe:0`)
+ * without touching disk or triggering unhandled EPIPE errors if the child exits early.
+ */
+function writeBufferToChildStdin(child, buf) {
+  if (!child || !child.stdin || !buf || buf.length === 0) return;
+  child.stdin.on('error', () => {
+    // Ignore EPIPE / premature close when ffmpeg stops reading after grabbing the first frame
+  });
+  try {
+    child.stdin.end(buf);
+  } catch {
+    // Ignore synchronous write errors if child exited immediately
+  }
+}
+
+/**
  * Decodes a single thumbnail frame & codec metadata from a file or bounded buffer via bundled `ffmpeg`.
+ * Buffer inputs are streamed strictly in memory via `pipe:0` so previews never write to `os.tmpdir()`.
  */
 async function probeVideoFrameWithFfmpeg(inputSource) {
   const { ffmpeg, ffprobe } = getEnginePaths();
   if (!ffmpeg) return null;
 
-  let tempFile = null;
-  let targetPath = inputSource.filePath || null;
+  const targetPath = inputSource?.filePath || null;
+  const rawBuf = !targetPath && inputSource?.buffer && inputSource.buffer.length > 0
+    ? Buffer.from(
+        inputSource.buffer.subarray(0, Math.min(inputSource.buffer.length, 16 * 1024 * 1024)),
+      )
+    : null;
 
-  try {
-    if (!targetPath && inputSource.buffer && inputSource.buffer.length > 0) {
-      tempFile = path.join(os.tmpdir(), `td_vid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.bin`);
-      fs.writeFileSync(tempFile, Buffer.from(inputSource.buffer));
-      targetPath = tempFile;
-    }
-    if (!targetPath || !fs.existsSync(targetPath)) return null;
+  if (targetPath && !fs.existsSync(targetPath)) return null;
+  if (!targetPath && (!rawBuf || rawBuf.length === 0)) return null;
 
-    let width = null;
-    let height = null;
-    let codec = null;
-    let durationSec = null;
+  const inputArg = targetPath || 'pipe:0';
 
-    if (ffprobe) {
-      const probeRes = await execBinaryText(
+  let width = null;
+  let height = null;
+  let codec = null;
+  let durationSec = null;
+
+  if (ffprobe) {
+    const probeParsed = await new Promise((resolve) => {
+      const child = spawn(
         ffprobe,
         [
           '-v', 'error',
           '-select_streams', 'v:0',
           '-show_entries', 'stream=codec_name,width,height:format=duration',
           '-of', 'json',
-          targetPath,
+          '-i', inputArg,
         ],
-        { timeout: 8000 },
+        { windowsHide: true, stdio: [rawBuf ? 'pipe' : 'ignore', 'pipe', 'pipe'] },
       );
-      if (probeRes.ok && probeRes.stdout) {
-        try {
-          const parsed = JSON.parse(probeRes.stdout);
-          const stream = parsed.streams && parsed.streams[0];
-          if (stream) {
-            codec = stream.codec_name || null;
-            width = Number(stream.width) || null;
-            height = Number(stream.height) || null;
-          }
-          if (parsed.format && parsed.format.duration) {
-            const d = Number(parsed.format.duration);
-            if (Number.isFinite(d) && d > 0) durationSec = d;
-          }
-        } catch {
-          // ignore probe parse failure
-        }
-      }
-    }
-
-    const thumbBytes = await new Promise((resolve) => {
-      const child = spawn(
-        ffmpeg,
-        [
-          '-hide_banner',
-          '-loglevel', 'error',
-          '-err_detect', 'ignore_err',
-          '-i', targetPath,
-          '-frames:v', '1',
-          '-vf', 'scale=480:-2',
-          '-f', 'image2pipe',
-          '-vcodec', 'mjpeg',
-          'pipe:1',
-        ],
-        { windowsHide: true },
-      );
-      const chunks = [];
+      const outChunks = [];
       let total = 0;
       const timer = setTimeout(() => {
-        child.kill();
-      }, 9000);
-
+        try { child.kill(); } catch { /* ignore */ }
+      }, 8000);
+      if (rawBuf) writeBufferToChildStdin(child, rawBuf);
       child.stdout.on('data', (c) => {
-        if (total < 2 * 1024 * 1024) {
-          chunks.push(c);
+        if (total < 1024 * 1024) {
+          outChunks.push(c);
           total += c.length;
         }
       });
-      child.on('close', () => {
+      child.on('close', (code) => {
         clearTimeout(timer);
-        resolve(chunks.length > 0 ? Buffer.concat(chunks) : null);
+        if (code !== 0 || outChunks.length === 0) {
+          resolve(null);
+          return;
+        }
+        try {
+          resolve(JSON.parse(Buffer.concat(outChunks).toString('utf8')));
+        } catch {
+          resolve(null);
+        }
       });
       child.on('error', () => {
         clearTimeout(timer);
@@ -800,23 +792,67 @@ async function probeVideoFrameWithFfmpeg(inputSource) {
       });
     });
 
-    if (!thumbBytes && !codec) return null;
-    return {
-      thumbnailDataUrl: thumbBytes ? `data:image/jpeg;base64,${thumbBytes.toString('base64')}` : undefined,
-      codec,
-      width,
-      height,
-      durationSec,
-    };
-  } finally {
-    if (tempFile && fs.existsSync(tempFile)) {
-      try {
-        fs.unlinkSync(tempFile);
-      } catch {
-        // ignore cleanup error
+    if (probeParsed) {
+      const stream = probeParsed.streams && probeParsed.streams[0];
+      if (stream) {
+        codec = stream.codec_name || null;
+        width = Number(stream.width) || null;
+        height = Number(stream.height) || null;
+      }
+      if (probeParsed.format && probeParsed.format.duration) {
+        const d = Number(probeParsed.format.duration);
+        if (Number.isFinite(d) && d > 0) durationSec = d;
       }
     }
   }
+
+  const thumbBytes = await new Promise((resolve) => {
+    const child = spawn(
+      ffmpeg,
+      [
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-err_detect', 'ignore_err',
+        '-i', inputArg,
+        '-frames:v', '1',
+        '-vf', 'scale=480:-2',
+        '-f', 'image2pipe',
+        '-vcodec', 'mjpeg',
+        'pipe:1',
+      ],
+      { windowsHide: true, stdio: [rawBuf ? 'pipe' : 'ignore', 'pipe', 'pipe'] },
+    );
+    const chunks = [];
+    let total = 0;
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+    }, 9000);
+
+    if (rawBuf) writeBufferToChildStdin(child, rawBuf);
+    child.stdout.on('data', (c) => {
+      if (total < 2 * 1024 * 1024) {
+        chunks.push(c);
+        total += c.length;
+      }
+    });
+    child.on('close', () => {
+      clearTimeout(timer);
+      resolve(chunks.length > 0 ? Buffer.concat(chunks) : null);
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+  });
+
+  if (!thumbBytes && !codec) return null;
+  return {
+    thumbnailDataUrl: thumbBytes ? `data:image/jpeg;base64,${thumbBytes.toString('base64')}` : undefined,
+    codec,
+    width,
+    height,
+    durationSec,
+  };
 }
 
 /**

@@ -226,16 +226,17 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
 
     const params =
       focusedRefKind === 'native-file' && focusedRefPath
-        ? { filePath: focusedRefPath }
+        ? { filePath: focusedRefPath, scannedDevicePath: scannedDevicePath ?? undefined }
         : focusedRefKind === 'native-tsk' && focusedRefPath
           ? {
               devicePath: focusedRefPath,
+              scannedDevicePath: scannedDevicePath ?? undefined,
               tskInode: focusedTskInode,
               tskOffset: focusedTskOffset,
               sectorSize: focusedSectorSize,
             }
           : vidData && vidData.byteLength > 0
-            ? { buffer: vidData }
+            ? { buffer: vidData, scannedDevicePath: scannedDevicePath ?? undefined }
             : null;
     if (!params) return;
 
@@ -269,6 +270,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     focusedTskOffset,
     focusedSectorSize,
     hydratedBytesForFocused,
+    scannedDevicePath,
   ]);
 
   useEffect(() => {

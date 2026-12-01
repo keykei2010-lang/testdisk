@@ -363,6 +363,7 @@ export const App: React.FC = () => {
   const [diskBytes, setDiskBytes] = useState<Uint8Array>(EMPTY_DISK_BYTES);
   const [repairedDiskBytes, setRepairedDiskBytes] = useState<Uint8Array | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [unverifiedSaveRetry, setUnverifiedSaveRetry] = useState<(() => void) | null>(null);
 
   // Explorer navigation state
   const [treeMode, setTreeMode] = useState<TreeMode>('type');
@@ -1058,7 +1059,11 @@ export const App: React.FC = () => {
     setActiveScreen('home');
   };
 
-  const startFreshScanState = (bytes: Uint8Array, scopePartitionId?: string | null) => {
+  const startFreshScanState = (
+    bytes: Uint8Array,
+    scopePartitionId?: string | null,
+    sourceDevicePath?: string | null,
+  ) => {
     if (bytes.length === 0) return;
     clearPreviewCache();
     if (activeNativeScanIdRef.current) {
@@ -1076,7 +1081,9 @@ export const App: React.FC = () => {
     setNativeDiskTotalBytes(0);
     setExtraLostPartitions([]);
     setRestoredMbrLbas(new Set());
-    setScannedDevicePath(null);
+    if (sourceDevicePath !== undefined) {
+      setScannedDevicePath(sourceDevicePath);
+    }
     nativeDriveTargetRef.current = null;
     isPausedRef.current = false;
     setIsPaused(false);
@@ -1585,7 +1592,9 @@ export const App: React.FC = () => {
     if (localCheck.partitions.some((p) => p.status === 'Deleted / Lost')) {
       setLostModalOpen(true);
     }
-    startFreshScanState(buf, null);
+    const desktopPath =
+      getDesktopBridge()?.getPathForFile?.(file) ?? (file as File & { path?: string }).path ?? null;
+    startFreshScanState(buf, null, desktopPath);
   };
 
   const handleOpenDiskPicker = async () => {
@@ -1611,7 +1620,7 @@ export const App: React.FC = () => {
         if (localCheck.partitions.some((p) => p.status === 'Deleted / Lost')) {
           setLostModalOpen(true);
         }
-        startFreshScanState(bytes, null);
+        startFreshScanState(bytes, null, picked.path);
       }
     } catch {
       setLoadError(`Could not open disk image "${picked.name}".`);
@@ -2280,6 +2289,7 @@ export const App: React.FC = () => {
   const handleRepairFile = async (
     target: ExplorerFileItem,
     referenceBytes?: Uint8Array,
+    allowUnverifiedDestination = false,
   ): Promise<void> => {
     let sourceBytes = target.data;
     if (
@@ -2311,6 +2321,7 @@ export const App: React.FC = () => {
             target.sourceRef?.kind === 'native-file'
               ? target.sourceRef.devicePath
               : undefined,
+          scannedDevicePath: scannedDevicePath ?? undefined,
           devicePath: target.sourceRef?.devicePath,
           offset: target.sourceRef?.offset,
           size: target.sourceRef?.size,
@@ -2327,11 +2338,17 @@ export const App: React.FC = () => {
           referenceBuffer: referenceBytes,
           allowTranscodeFallback: true,
           saveWithDialogIfLarge: isNative,
+          allowUnverifiedDestination,
         })
         .catch(() => null);
 
       if (ipcRes?.canceled) return;
       if (ipcRes && !ipcRes.ok && ipcRes.error) {
+        if (ipcRes.unverifiedDestination && !allowUnverifiedDestination) {
+          setUnverifiedSaveRetry(() => () => void handleRepairFile(target, referenceBytes, true));
+        } else {
+          setUnverifiedSaveRetry(null);
+        }
         setLoadError(ipcRes.error);
         return;
       }
@@ -2431,22 +2448,52 @@ export const App: React.FC = () => {
     setFidentifyItems(updater);
   };
 
-  const handleDownloadRepairedImg = () => {
+  const handleDownloadRepairedImg = async (allowUnverifiedDestination = false) => {
     if (!repairedDiskBytes && (diskBytes.length === 0 || useNativeScan || sessionReadOnly)) {
       setLoadError('Repaired disk image export is only available for full in-memory disk images.');
       return;
     }
     const src = repairedDiskBytes ?? diskBytes;
+    const defaultName = appendFilenameSuffix(diskName, '_repaired', 'img');
+    const bridge = getDesktopBridge();
+    if (bridge?.saveBinaryFile) {
+      setUnverifiedSaveRetry(null);
+      const res = await bridge.saveBinaryFile({
+        defaultName,
+        title: 'Save Repaired Disk Image (Choose a Different Drive)',
+        filters: [
+          { name: 'Disk Image', extensions: ['img', 'raw', 'dd'] },
+          { name: 'All Files', extensions: ['*'] },
+        ],
+        bytes: src,
+        sourcePaths: scannedDevicePath ? [scannedDevicePath] : [],
+        allowUnverifiedDestination,
+      });
+      if (res.unverifiedDestination) {
+        setUnverifiedSaveRetry(() => () => void handleDownloadRepairedImg(true));
+      }
+      if (res.error) {
+        setLoadError(res.error);
+      } else if (!res.canceled && res.filePath) {
+        setLoadError(null);
+        setMbrActionNotice(`Repaired disk image saved to ${res.filePath}`);
+      }
+      return;
+    }
+
     const blob = new Blob([src.slice().buffer], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = appendFilenameSuffix(diskName, '_repaired', 'img');
+    a.download = defaultName;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  const handleDownloadSingleFile = async (item: ExplorerFileItem) => {
+  const handleDownloadSingleFile = async (
+    item: ExplorerFileItem,
+    allowUnverifiedDestination = false,
+  ) => {
     const bridge = getDesktopBridge();
     const outName = resolvePreferredExtension(item.filename, item.extension);
     if (
@@ -2458,9 +2505,11 @@ export const App: React.FC = () => {
         item.sourceRef.kind === 'native-file' ||
         item.sourceRef.kind === 'native-tsk')
     ) {
+      setUnverifiedSaveRetry(null);
       const res = await bridge.recoverFilesToFolder({
         destinationDir: null,
         scannedDevicePath: scannedDevicePath ?? item.sourceRef.devicePath ?? undefined,
+        allowUnverifiedDestination,
         items: [
           {
             filename: outName,
@@ -2490,10 +2539,50 @@ export const App: React.FC = () => {
           },
         ],
       });
+      if (res?.unverifiedDestination) {
+        setUnverifiedSaveRetry(() => () => void handleDownloadSingleFile(item, true));
+      }
       if (res?.error) {
         setLoadError(res.error);
       } else if (res?.failures && res.failures.length > 0 && !res.canceled) {
         setLoadError(res.failures.map((f) => `${f.filename}: ${f.reason}`).join(' | '));
+      }
+      return;
+    }
+
+    if (bridge?.saveBinaryFile) {
+      let bytes = item.data;
+      if (item.sourceRef?.browserFile && !item.repaired && bytes.byteLength < item.sourceRef.browserFile.size) {
+        bytes = new Uint8Array(await item.sourceRef.browserFile.arrayBuffer());
+      }
+      const sourcePaths = Array.from(
+        new Set(
+          [scannedDevicePath, item.sourceRef?.devicePath].filter((x): x is string => Boolean(x)),
+        ),
+      );
+      setUnverifiedSaveRetry(null);
+      const extClean = item.extension.replace(/^\./, '').trim();
+      const res = await bridge.saveBinaryFile({
+        defaultName: outName,
+        title: 'Save Recovered File (Choose a Different Drive)',
+        filters: extClean
+          ? [
+              { name: `${extClean.toUpperCase()} File`, extensions: [extClean] },
+              { name: 'All Files', extensions: ['*'] },
+            ]
+          : [{ name: 'All Files', extensions: ['*'] }],
+        bytes,
+        sourcePaths,
+        allowUnverifiedDestination,
+      });
+      if (res.unverifiedDestination) {
+        setUnverifiedSaveRetry(() => () => void handleDownloadSingleFile(item, true));
+      }
+      if (res.error) {
+        setLoadError(res.error);
+      } else if (!res.canceled && res.filePath) {
+        setLoadError(null);
+        setMbrActionNotice(`Saved ${outName} to ${res.filePath}`);
       }
       return;
     }
@@ -2589,7 +2678,7 @@ export const App: React.FC = () => {
     sortDir,
   ]);
 
-  const handleExportCsv = async () => {
+  const handleExportCsv = async (allowUnverifiedDestination = false) => {
     const exportItems = visibleItems.length > 0 ? visibleItems : allItems;
     if (exportItems.length === 0) return;
     const csv = buildCsvReport(exportItems, diskName || 'Disk');
@@ -2597,16 +2686,22 @@ export const App: React.FC = () => {
     const defaultName = `${baseName || 'recovery'}_inventory.csv`;
     const bridge = getDesktopBridge();
     if (bridge) {
+      setUnverifiedSaveRetry(null);
       const res = await bridge.saveTextReport({
         defaultName,
         title: 'Export Recovery Inventory CSV',
         filters: [{ name: 'CSV Spreadsheet', extensions: ['csv'] }],
         content: csv,
         scannedDevicePath: scannedDevicePath ?? undefined,
+        allowUnverifiedDestination,
       });
+      if (res.unverifiedDestination) {
+        setUnverifiedSaveRetry(() => () => void handleExportCsv(true));
+      }
       if (res.error) {
         setLoadError(res.error);
       } else if (!res.canceled && res.filePath) {
+        setLoadError(null);
         setMbrActionNotice(`CSV inventory exported to ${res.filePath}`);
       }
       return;
@@ -2620,7 +2715,7 @@ export const App: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const handleExportDfxml = async () => {
+  const handleExportDfxml = async (allowUnverifiedDestination = false) => {
     const exportItems = visibleItems.length > 0 ? visibleItems : allItems;
     if (exportItems.length === 0) return;
     const xml = buildDfxmlReport({
@@ -2632,16 +2727,22 @@ export const App: React.FC = () => {
     const defaultName = `${baseName || 'recovery'}_report.dfxml.xml`;
     const bridge = getDesktopBridge();
     if (bridge) {
+      setUnverifiedSaveRetry(null);
       const res = await bridge.saveTextReport({
         defaultName,
         title: 'Export DFXML Forensic Report',
         filters: [{ name: 'DFXML Report', extensions: ['xml', 'dfxml'] }],
         content: xml,
         scannedDevicePath: scannedDevicePath ?? undefined,
+        allowUnverifiedDestination,
       });
+      if (res.unverifiedDestination) {
+        setUnverifiedSaveRetry(() => () => void handleExportDfxml(true));
+      }
       if (res.error) {
         setLoadError(res.error);
       } else if (!res.canceled && res.filePath) {
+        setLoadError(null);
         setMbrActionNotice(`DFXML report exported to ${res.filePath}`);
       }
       return;
@@ -2655,7 +2756,7 @@ export const App: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const handleExportSession = async () => {
+  const handleExportSession = async (allowUnverifiedDestination = false) => {
     if (allItems.length === 0) return;
     const serialized: SerializedScanSessionItem[] = allItems.map((item) => ({
       id: item.id,
@@ -2747,16 +2848,22 @@ export const App: React.FC = () => {
     const defaultName = `${baseName || 'recovery'}.tdscan.json`;
     const bridge = getDesktopBridge();
     if (bridge) {
+      setUnverifiedSaveRetry(null);
       const res = await bridge.saveTextReport({
         defaultName,
         title: 'Save Scan Session (.tdscan.json)',
         filters: [{ name: 'Recovery Scan Session', extensions: ['json', 'tdscan.json'] }],
         content: json,
         scannedDevicePath: scannedDevicePath ?? undefined,
+        allowUnverifiedDestination,
       });
+      if (res.unverifiedDestination) {
+        setUnverifiedSaveRetry(() => () => void handleExportSession(true));
+      }
       if (res.error) {
         setLoadError(res.error);
       } else if (!res.canceled && res.filePath) {
+        setLoadError(null);
         setMbrActionNotice(`Scan session saved (${serialized.length} files) to ${res.filePath}`);
       }
       return;
@@ -3380,7 +3487,27 @@ export const App: React.FC = () => {
                     Relaunch as Administrator
                   </button>
                 )}
-                <button type="button" onClick={() => setLoadError(null)} className="text-rose-200">
+                {unverifiedSaveRetry && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fn = unverifiedSaveRetry;
+                      setUnverifiedSaveRetry(null);
+                      fn();
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/20 border border-amber-400/40 text-amber-100 hover:bg-amber-500/30 font-medium"
+                  >
+                    Allow Unverified Drive &amp; Retry
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoadError(null);
+                    setUnverifiedSaveRetry(null);
+                  }}
+                  className="text-rose-200"
+                >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -3764,7 +3891,27 @@ export const App: React.FC = () => {
                     Relaunch as Administrator
                   </button>
                 )}
-                <button type="button" onClick={() => setLoadError(null)} className="text-rose-200">
+                {unverifiedSaveRetry && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fn = unverifiedSaveRetry;
+                      setUnverifiedSaveRetry(null);
+                      fn();
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/20 border border-amber-400/40 text-amber-100 hover:bg-amber-500/30 font-medium"
+                  >
+                    Allow Unverified Drive &amp; Retry
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoadError(null);
+                    setUnverifiedSaveRetry(null);
+                  }}
+                  className="text-rose-200"
+                >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -3791,7 +3938,7 @@ export const App: React.FC = () => {
                 {repairedDiskBytes && (
                   <button
                     type="button"
-                    onClick={handleDownloadRepairedImg}
+                    onClick={() => void handleDownloadRepairedImg()}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-100 font-medium"
                   >
                     <Download className="w-3 h-3" />

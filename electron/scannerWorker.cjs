@@ -110,6 +110,23 @@ function checkRangeAllocation(absOffset, sizeBytes, unallocatedOnly, allocatedBi
   return { anyAllocated: false, allVerified };
 }
 
+function isOffsetInAnyBitmapVolume(absOffset, allocatedBitmaps) {
+  if (!allocatedBitmaps || allocatedBitmaps.length === 0) return false;
+  for (const bmInfo of allocatedBitmaps) {
+    if (absOffset >= bmInfo.volStart && absOffset < bmInfo.volEnd) return true;
+  }
+  return false;
+}
+
+function isRangeInsideAnyBitmapVolume(absOffset, sizeBytes, allocatedBitmaps) {
+  if (!allocatedBitmaps || allocatedBitmaps.length === 0) return false;
+  const endOffset = absOffset + Math.max(1, Number(sizeBytes) || 1);
+  for (const bmInfo of allocatedBitmaps) {
+    if (absOffset < bmInfo.volEnd && endOffset > bmInfo.volStart) return true;
+  }
+  return false;
+}
+
 const FIRST_BYTE_MAGIC = new Uint8Array(256);
 for (const b of [
   0xff, 0x89, 0x47, 0x42, 0x38, 0x76, 0x44, 0x46, 0x49, 0x4d, 0x1a, 0x52, 0x30,
@@ -811,7 +828,9 @@ async function scanRange({
 
         const allocCheck = checkOffsetAllocation(absOffset, unallocatedOnly, allocatedBitmaps);
         if (unallocatedOnly) {
-          if (!allocCheck.verified) unverifiedCoverage = true;
+          if (!allocCheck.verified && isOffsetInAnyBitmapVolume(absOffset, allocatedBitmaps)) {
+            unverifiedCoverage = true;
+          }
           if (allocCheck.allocated) {
             const jumpTo = allocCheck.nextClusterOffset > absOffset ? allocCheck.nextClusterOffset : absOffset + scanStep;
             const clusterJump = Math.ceil((jumpTo - absOffset) / scanStep) * scanStep;
@@ -1115,7 +1134,9 @@ async function scanRange({
               continue;
             }
             if (!spanAlloc.allVerified) {
-              unverifiedCoverage = true;
+              if (isRangeInsideAnyBitmapVolume(absOffset, measured.size, allocatedBitmaps)) {
+                unverifiedCoverage = true;
+              }
               spanVerified = false;
             } else {
               spanVerified = true;

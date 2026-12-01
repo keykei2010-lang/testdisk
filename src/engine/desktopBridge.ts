@@ -303,6 +303,7 @@ export interface DesktopBridge {
     startPhase?: 'quick' | 'deep';
     unallocatedOnly?: boolean;
     includeExisting?: boolean;
+    lostScanMode?: 'adaptive' | 'full';
     pathFilter?: string;
     resumeOffset?: number;
   }) => Promise<DriveScanResult>;

@@ -247,7 +247,13 @@ async function runMmlsPartitions(devicePath, sectorSize = 512) {
     const endLba = Number(m[2]);
     const sectors = Number(m[3]);
     const desc = m[4].trim();
-    if (/unallocated|meta|primary table|safety/i.test(desc)) continue;
+    if (
+      /unallocated|\bmeta\b|primary table|secondary table|backup table|safety|gpt header|partition table|microsoft reserved|bios boot|\bmsr\b/i.test(
+        desc,
+      )
+    ) {
+      continue;
+    }
     const sec = Math.max(512, Number(sectorSize) || 512);
     parts.push({
       startLba,

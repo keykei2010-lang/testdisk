@@ -54,7 +54,7 @@ const activeLocationScans = new Map();
 const activeCrcHydrations = new Map();
 const WINDOWS_EPOCH_DIFF_MS = 11644473600000;
 const NTFS_BITMAP_MAX_BYTES = 128 * 1024 * 1024;
-const DEFAULT_MAX_MFT_RECORDS = 1000000;
+const DEFAULT_MAX_MFT_RECORDS = 2500000;
 const DEFAULT_MAX_HUNT_RECORDS = 2500000;
 const DEFAULT_MAX_HUNT_RECORDS_FULL = 10000000;
 const DEFAULT_LOST_PART_MIB_PROBES = 16384;
@@ -824,7 +824,7 @@ function createLostPartitionFinder(fd, limitBytes, sectorSizeHint, maxScanBytes 
     }
   };
 
-  const clampAndValidateSize = (off, rawSizeBytes, label, boundBytes = cap) => {
+  const clampAndValidateSize = (off, rawSizeBytes, label, boundBytes = limitBytes) => {
     if (!Number.isFinite(rawSizeBytes) || rawSizeBytes <= 0 || rawSizeBytes > boundBytes * 16) {
       return null;
     }
@@ -836,11 +836,12 @@ function createLostPartitionFinder(fd, limitBytes, sectorSizeHint, maxScanBytes 
   };
 
   const inspectCandidate = (off, originLabel, allowBeyondCap = false) => {
-    const bound = allowBeyondCap ? limitBytes : cap;
-    if (seenOffsets.has(off) || knownBackupOffsets.has(off) || off < 0 || off + 512 > bound) return;
+    const startBound = allowBeyondCap ? limitBytes : cap;
+    const bound = limitBytes;
+    if (seenOffsets.has(off) || knownBackupOffsets.has(off) || off < 0 || off + 512 > startBound) return;
     let n = 0;
     try {
-      const readLen = off + 2048 <= bound ? 2048 : 512;
+      const readLen = off + 2048 <= startBound ? 2048 : 512;
       n = readAlignedSync(fd, boot, 0, readLen, off, sectorSize);
     } catch {
       return;
@@ -1061,10 +1062,10 @@ function createLostPartitionFinder(fd, limitBytes, sectorSizeHint, maxScanBytes 
   };
 
   // Seed already known MBR/GPT table partitions + Backup GPT header (recovers multi-TB GPT partitions even when MBR/LBA1 are wiped)
-  const listedVolumes = detectVolumesFromDisk(fd, cap, sectorSize);
+  const listedVolumes = detectVolumesFromDisk(fd, limitBytes, sectorSize);
   for (const v of listedVolumes) {
     registerBackupOffsets(v.volStart, v.fsType, v.bps || sectorSize, v.totalSectors || 0, v.volEnd || 0);
-    inspectCandidate(v.volStart, v.volStart === 0 ? 'Volume Root' : 'Partition Table');
+    inspectCandidate(v.volStart, v.volStart === 0 ? 'Volume Root' : 'Partition Table', true);
   }
   probeBackupGptHeader();
 
@@ -6097,8 +6098,10 @@ async function scanLostPartitionsHandlerImpl({
     const statSize = fs.fstatSync(fd).size;
     const limitBytes = totalBytes > 0 ? Math.min(totalBytes, statSize || totalBytes) : statSize;
     const sectorSize = detectSectorSizeSync(fd);
-    const partitions = await scanLostPartitionsFromFdAsync(fd, limitBytes, sectorSize, 256 * 1024 * 1024 * 1024, {
-      lostScanMode: lostScanMode === 'full' ? 'full' : 'adaptive',
+    const effectiveLostMode = lostScanMode === 'full' ? 'full' : 'adaptive';
+    const effectiveMaxScanBytes = effectiveLostMode === 'full' ? 256 * 1024 * 1024 * 1024 : limitBytes;
+    const partitions = await scanLostPartitionsFromFdAsync(fd, limitBytes, sectorSize, effectiveMaxScanBytes, {
+      lostScanMode: effectiveLostMode,
     });
     const warnings = [...(partitions.warnings || [])];
     const resolvedSec = partitions.sectorSize || sectorSize;
@@ -6190,8 +6193,10 @@ async function startDriveScanHandlerImpl(
 
     // Always discover unmapped lost partitions (even on deep-only or resumed scans) while isolating overlapping allocation maps (#1, #2)
     if (!state.cancelled) {
-      const lostPartitions = await scanLostPartitionsFromFdAsync(fd, limitBytes, sectorSize, 256 * 1024 * 1024 * 1024, {
-        lostScanMode: lostScanMode === 'full' ? 'full' : 'adaptive',
+      const effectiveLostMode = lostScanMode === 'full' ? 'full' : 'adaptive';
+      const effectiveLostMaxBytes = effectiveLostMode === 'full' ? 256 * 1024 * 1024 * 1024 : limitBytes;
+      const lostPartitions = await scanLostPartitionsFromFdAsync(fd, limitBytes, sectorSize, effectiveLostMaxBytes, {
+        lostScanMode: effectiveLostMode,
         scanState: state,
       });
       if (lostPartitions.warnings?.length) {
@@ -6335,9 +6340,12 @@ async function startDriveScanHandlerImpl(
         );
         const mmlsParts = await runMmlsPartitions(devicePath, sectorSize);
         const knownStarts = new Set(volumes.map((v) => v.volStart));
+        const bitlockerStarts = new Set(volumes.filter((v) => v.fsType === 'bitlocker').map((v) => v.volStart));
         const targetOffsets = [];
 
         for (const mp of mmlsParts) {
+          if (bitlockerStarts.has(mp.startByte)) continue;
+          if (/bitlocker|reserved|partition table|gpt header|unallocated/i.test(mp.description || '')) continue;
           if (!knownStarts.has(mp.startByte) || results.length === 0) {
             targetOffsets.push({ startByte: mp.startByte, label: mp.description || 'Volume' });
           }
@@ -6360,7 +6368,14 @@ async function startDriveScanHandlerImpl(
             25000,
             sectorSize,
           );
-          if (tskRows.warnings?.length) scanWarnings.push(...tskRows.warnings);
+          if (tskRows.warnings?.length) {
+            for (const w of tskRows.warnings) {
+              if (results.length > 0 && tskRows.length === 0 && /cannot determine file system type/i.test(w)) {
+                continue;
+              }
+              scanWarnings.push(w);
+            }
+          }
           for (const row of tskRows) {
             const key = `${target.startByte}:${String(row.originalPath || '').toLowerCase()}:${row.size}`;
             if (tskSeenKeys.has(key)) continue;
@@ -6608,7 +6623,15 @@ async function startDriveScanHandlerImpl(
   if (workerErrors.length > 0) {
     scanWarnings.push(...workerErrors);
   }
-  if (unverifiedWorkerCoverage) {
+  const hasMissingFsBitmap =
+    unallocatedOnly &&
+    volumes.some(
+      (v) =>
+        !v.overlapsListedVolume &&
+        v.fsType !== 'bitlocker' &&
+        !allocatedBitmaps.some((bm) => bm.volStart >= v.volStart && bm.volStart < v.volEnd),
+    );
+  if (unverifiedWorkerCoverage || hasMissingFsBitmap || (unallocatedOnly && allocatedBitmaps.some((b) => b.hadReadError))) {
     scanWarnings.push('Unallocated filter ran without full cluster-bitmap verification on part of the disk.');
   }
 

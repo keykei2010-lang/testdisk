@@ -1511,6 +1511,7 @@ export const App: React.FC = () => {
         startPhase: effectiveStartPhase,
         unallocatedOnly,
         includeExisting: true,
+        lostScanMode: effectiveLostMode,
       });
       if (activeNativeScanIdRef.current !== scanId) return;
       if (flushTimer !== null) {

@@ -4603,6 +4603,107 @@ test('Tier 1 safety regressions (C1, H1, H4, H8): multi-extent/reparse/hard-link
   }
 });
 
+test('Deep scan diagnostics regressions: partition size validated against physical limitBytes (not maxScanBytes), and unverifiedCoverage ignores GPT/alignment gaps', async () => {
+  const cjsReq = createRequire(import.meta.url);
+  const { scanLostPartitionsFromFd, DEFAULT_MAX_MFT_RECORDS } = cjsReq('../electron/main.cjs');
+  const { scanRange } = cjsReq('../electron/scannerWorker.cjs');
+
+  assert.ok(DEFAULT_MAX_MFT_RECORDS >= 2500000);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-diag-fix-'));
+  try {
+    // 1. 4 MiB disk with MBR NTFS partition starting at LBA 2048 (1 MiB) declaring 3 MiB (full rest of disk),
+    // scanned with maxScanBytes = 2 MiB: partition size MUST NOT be clamped to 2 MiB!
+    const disk4mPath = path.join(tmpDir, 'disk4m.img');
+    const disk4m = Buffer.alloc(4 * 1024 * 1024);
+    const pOff = 0x1be;
+    disk4m[pOff + 4] = 0x07;
+    disk4m.writeUInt32LE(2048, pOff + 8);
+    disk4m.writeUInt32LE(6144, pOff + 12); // 3 MiB
+    disk4m[510] = 0x55;
+    disk4m[511] = 0xaa;
+
+    const vbrOff = 2048 * 512;
+    disk4m[vbrOff] = 0xeb;
+    disk4m[vbrOff + 1] = 0x52;
+    disk4m[vbrOff + 2] = 0x90;
+    disk4m.write('NTFS    ', vbrOff + 3, 'ascii');
+    disk4m.writeUInt16LE(512, vbrOff + 11);
+    disk4m[vbrOff + 13] = 8;
+    disk4m.writeBigUInt64LE(6144n, vbrOff + 40); // 3 MiB
+    disk4m[vbrOff + 510] = 0x55;
+    disk4m[vbrOff + 511] = 0xaa;
+    fs.writeFileSync(disk4mPath, disk4m);
+
+    const fd = fs.openSync(disk4mPath, 'r');
+    try {
+      const parts = scanLostPartitionsFromFd(fd, disk4m.length, 512, 2 * 1024 * 1024, {
+        lostScanMode: 'adaptive',
+      });
+      const ntfsPart = parts.find((p: { startLba: number }) => p.startLba === 2048);
+      assert.ok(ntfsPart, 'Expected NTFS partition at LBA 2048');
+      assert.equal(ntfsPart.sizeBytes, 3 * 1024 * 1024);
+      const clampWarn = (parts.warnings as string[]).find((w) => /exceeding scan limit/i.test(w));
+      assert.equal(clampWarn, undefined, `Unexpected clamping warning: ${clampWarn}`);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    // 2. scannerWorker unverifiedCoverage: unpartitioned GPT/MSR gaps outside bitmap volume do NOT trigger false unverifiedCoverage,
+    // while unreadable bitmap sectors INSIDE the volume DO trigger unverifiedCoverage.
+    const gapImgPath = path.join(tmpDir, 'gap_bitmap.img');
+    const gapImg = Buffer.alloc(32768);
+    const miniJpg = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+      0xff, 0xdb, 0x00, 0x04, 0x00, 0x00,
+      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xaa, 0xff, 0xd9,
+    ]);
+    miniJpg.copy(gapImg, 512);
+    fs.writeFileSync(gapImgPath, gapImg);
+
+    const healthyBm = [{
+      volStart: 8192,
+      volEnd: 24576,
+      clusterBytes: 4096,
+      bitmap: Buffer.from([0x00]),
+      sectorValidity: Buffer.from([0x01]),
+    }];
+    const resHealthy = await scanRange({
+      devicePath: gapImgPath,
+      rangeStart: 0,
+      rangeEnd: gapImg.length,
+      totalLimitBytes: gapImg.length,
+      step: 512,
+      sectorSize: 512,
+      unallocatedOnly: true,
+      allocatedBitmaps: healthyBm,
+    });
+    assert.equal(resHealthy.unverifiedCoverage, false);
+
+    const corruptBm = [{
+      volStart: 8192,
+      volEnd: 24576,
+      clusterBytes: 4096,
+      bitmap: Buffer.from([0x00]),
+      sectorValidity: Buffer.from([0x00]),
+    }];
+    const resCorrupt = await scanRange({
+      devicePath: gapImgPath,
+      rangeStart: 0,
+      rangeEnd: gapImg.length,
+      totalLimitBytes: gapImg.length,
+      step: 512,
+      sectorSize: 512,
+      unallocatedOnly: true,
+      allocatedBitmaps: corruptBm,
+    });
+    assert.equal(resCorrupt.unverifiedCoverage, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

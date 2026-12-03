@@ -190,8 +190,9 @@ function processNtfsCompressedUnitsFromFdSync({
   onChunk = null,
 }) {
   const effSec = normalizeSectorSize(sectorSize || 512);
-  const cuClusters = Math.max(1, Number(compressionUnitClusters) || 16);
-  const cuBytes = cuClusters * clusterBytes;
+  const safeClusterBytes = Math.min(1048576, Math.max(512, Math.floor(Number(clusterBytes) || 4096)));
+  const cuClusters = Math.min(256, Math.max(1, Math.floor(Number(compressionUnitClusters) || 16)));
+  const cuBytes = cuClusters * safeClusterBytes;
   const targetTotal = Math.max(0, Math.min(Number(fileSize) || 0, Number(maxBytes) || 0));
   if (targetTotal === 0) {
     return { ok: true, buffer: Buffer.alloc(0), bytesWritten: 0, decompressedUnits: 0, badSectors: 0 };
@@ -252,19 +253,19 @@ function processNtfsCompressedUnitsFromFdSync({
 
     // Read physical clusters inside this CU
     const physicalSlices = slices.filter((s) => s.lcn >= 0);
-    const physicalClusters = physicalSlices.reduce((s, r) => s + r.clusterCount, 0);
-    const isFinalPartial = expectedUnitBytes < cuBytes && physicalClusters * clusterBytes < expectedUnitBytes;
+    const physicalClusters = Math.min(cuClusters, physicalSlices.reduce((s, r) => s + r.clusterCount, 0));
+    const isFinalPartial = expectedUnitBytes < cuBytes && physicalClusters * safeClusterBytes < expectedUnitBytes;
     const isCompressedCu = (hasSparse && hasPhysical) || isFinalPartial;
 
-    const physBytesTotal = physicalClusters * clusterBytes;
+    const physBytesTotal = physicalClusters * safeClusterBytes;
     const rawBuf = Buffer.alloc(physBytesTotal);
     let rawPos = 0;
     for (const ps of physicalSlices) {
-      const len = ps.clusterCount * clusterBytes;
-      const diskOff = volStart + ps.lcn * clusterBytes;
+      const len = ps.clusterCount * safeClusterBytes;
+      const diskOff = volStart + ps.lcn * safeClusterBytes;
       if (diskOff >= 0 && diskOff + len <= limitBytes) {
         try {
-          const res = readAlignedResilientSync(fd, rawBuf, rawPos, len, diskOff, effSec);
+          const res = readAlignedResilientSync(fd, rawBuf, rawPos, Math.min(len, physBytesTotal - rawPos), diskOff, effSec);
           badSectors += res.skippedSectors || 0;
         } catch {
           badSectors += Math.ceil(len / effSec);

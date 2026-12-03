@@ -377,7 +377,15 @@ async function runTskFlsScan(
  * Extracts a single TSK inode directly to a destination path using `icat`.
  * Verifies destination stream errors and expected byte length when supplied.
  */
-function extractTskInodeToFile(devicePath, partOffsetBytes, inode, destPath, expectedSize = 0, sectorSize = 512) {
+function extractTskInodeToFile(
+  devicePath,
+  partOffsetBytes,
+  inode,
+  destPath,
+  expectedSize = 0,
+  sectorSize = 512,
+  options = {},
+) {
   return new Promise((resolve) => {
     const { icat } = getEnginePaths();
     if (!icat || !/^[0-9]+(?:-[0-9]+-[0-9]+)?$/.test(String(inode))) {
@@ -391,6 +399,10 @@ function extractTskInodeToFile(devicePath, partOffsetBytes, inode, destPath, exp
     if (sectorOffset > 0) args.push('-o', String(sectorOffset));
     args.push('-r', devicePath, String(inode));
 
+    const idleTimeoutMs = Number(options?.idleTimeoutMs) > 0 ? Number(options.idleTimeoutMs) : 60000;
+    const totalTimeoutMs = Number(options?.totalTimeoutMs) > 0 ? Number(options.totalTimeoutMs) : 300000;
+    const abortSignal = options?.signal;
+
     const outStream = fs.createWriteStream(destPath, { flags: 'wx' });
     const child = spawn(icat, args, { windowsHide: true });
     let bytesWritten = 0;
@@ -400,20 +412,61 @@ function extractTskInodeToFile(devicePath, partOffsetBytes, inode, destPath, exp
     let streamFinished = false;
     let streamError = null;
     let settled = false;
+    let idleTimer = null;
+    let totalTimer = null;
+    let killEscalationTimer = null;
+
+    const cleanupTimers = () => {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (totalTimer) { clearTimeout(totalTimer); totalTimer = null; }
+      if (killEscalationTimer) { clearTimeout(killEscalationTimer); killEscalationTimer = null; }
+      if (abortSignal && typeof abortSignal.removeEventListener === 'function') {
+        abortSignal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const killChildSafely = (reason) => {
+      if (!streamError) {
+        streamError = new Error(reason);
+      }
+      try { child.kill(); } catch { /* ignore */ }
+      if (!killEscalationTimer) {
+        killEscalationTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        }, 500);
+        if (typeof killEscalationTimer.unref === 'function') killEscalationTimer.unref();
+      }
+      try { outStream.destroy(); } catch { /* ignore */ }
+      finishOnce();
+    };
+
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        killChildSafely(`Sleuth Kit icat stalled with no output for ${Math.round(idleTimeoutMs / 1000)}s.`);
+      }, idleTimeoutMs);
+      if (typeof idleTimer.unref === 'function') idleTimer.unref();
+    };
+
+    const onAbort = () => {
+      killChildSafely('Sleuth Kit icat extraction cancelled.');
+    };
 
     const finishOnce = () => {
       if (settled) return;
       if (streamError) {
         settled = true;
+        cleanupTimers();
         resolve({
           ok: false,
           bytesWritten,
-          error: `Destination write failed: ${streamError.message}`,
+          error: streamError.message || 'Destination write failed.',
         });
         return;
       }
       if (!childClosed || !streamFinished) return;
       settled = true;
+      cleanupTimers();
       const expected = Number.isFinite(Number(expectedSize)) ? Math.max(0, Number(expectedSize)) : 0;
       const shortWrite = expected > 0 && bytesWritten < expected;
       const oversizedWrite = expected > 0 && bytesWritten > expected;
@@ -437,15 +490,30 @@ function extractTskInodeToFile(devicePath, partOffsetBytes, inode, destPath, exp
       });
     };
 
+    if (abortSignal?.aborted) {
+      killChildSafely('Sleuth Kit icat extraction cancelled.');
+      return;
+    }
+    if (abortSignal && typeof abortSignal.addEventListener === 'function') {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
+    resetIdleTimer();
+    totalTimer = setTimeout(() => {
+      killChildSafely(`Sleuth Kit icat exceeded ${Math.round(totalTimeoutMs / 1000)}s timeout.`);
+    }, totalTimeoutMs);
+    if (typeof totalTimer.unref === 'function') totalTimer.unref();
+
     child.stdout.on('data', (chunk) => {
       bytesWritten += chunk.length;
+      resetIdleTimer();
     });
     child.stdout.pipe(outStream);
     child.stderr.on('data', (chunk) => {
       errText += chunk.toString('utf8');
+      resetIdleTimer();
     });
     outStream.on('error', (err) => {
-      streamError = err;
+      streamError = err ? new Error(`Destination write failed: ${err.message}`) : new Error('Destination write failed.');
       try {
         child.kill();
       } catch {
@@ -458,7 +526,7 @@ function extractTskInodeToFile(devicePath, partOffsetBytes, inode, destPath, exp
       finishOnce();
     });
     child.on('error', (err) => {
-      streamError = streamError || err;
+      streamError = streamError || new Error(`Destination write failed: ${err.message}`);
       outStream.destroy();
       finishOnce();
     });
@@ -730,6 +798,43 @@ function writeBufferToChildStdin(child, buf) {
   }
 }
 
+function validateLocalMediaFilePath(rawPath) {
+  if (typeof rawPath !== 'string') return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0') || trimmed.startsWith('-')) return null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const resolved = path.resolve(trimmed);
+    const lstat = fs.lstatSync(resolved);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) return null;
+    const canon = fs.realpathSync(resolved);
+    if (
+      !canon ||
+      canon.includes('\0') ||
+      canon.startsWith('-') ||
+      (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(canon) && !/^[a-zA-Z]:[\\/]/.test(canon))
+    ) {
+      return null;
+    }
+    const canonStat = fs.lstatSync(canon);
+    if (!canonStat.isFile()) return null;
+    return canon;
+  } catch {
+    return null;
+  }
+}
+
+function buildFfmpegInputArgs({ filePath = null, isBuffer = false } = {}) {
+  if (isBuffer) {
+    return ['-protocol_whitelist', 'pipe', '-i', 'pipe:0'];
+  }
+  const canon = validateLocalMediaFilePath(filePath);
+  if (!canon) return null;
+  return ['-protocol_whitelist', 'file,pipe', '-i', canon];
+}
+
 /**
  * Decodes a single thumbnail frame & codec metadata from a file or bounded buffer via bundled `ffmpeg`.
  * Buffer inputs are streamed strictly in memory via `pipe:0` so previews never write to `os.tmpdir()`.
@@ -738,17 +843,20 @@ async function probeVideoFrameWithFfmpeg(inputSource) {
   const { ffmpeg, ffprobe } = getEnginePaths();
   if (!ffmpeg) return null;
 
-  const targetPath = inputSource?.filePath || null;
-  const rawBuf = !targetPath && inputSource?.buffer && inputSource.buffer.length > 0
+  const requestedPath = inputSource?.filePath || null;
+  const validatedPath = requestedPath ? validateLocalMediaFilePath(requestedPath) : null;
+  if (requestedPath && !validatedPath) return null;
+
+  const rawBuf = !validatedPath && inputSource?.buffer && inputSource.buffer.length > 0
     ? Buffer.from(
-        inputSource.buffer.subarray(0, Math.min(inputSource.buffer.length, 16 * 1024 * 1024)),
+        inputSource.buffer.subarray(0, Math.min(inputSource.buffer.length, 24 * 1024 * 1024)),
       )
     : null;
 
-  if (targetPath && !fs.existsSync(targetPath)) return null;
-  if (!targetPath && (!rawBuf || rawBuf.length === 0)) return null;
+  if (!validatedPath && (!rawBuf || rawBuf.length === 0)) return null;
 
-  const inputArg = targetPath || 'pipe:0';
+  const inputArgs = buildFfmpegInputArgs({ filePath: validatedPath, isBuffer: Boolean(rawBuf) });
+  if (!inputArgs) return null;
 
   let width = null;
   let height = null;
@@ -764,25 +872,28 @@ async function probeVideoFrameWithFfmpeg(inputSource) {
           '-select_streams', 'v:0',
           '-show_entries', 'stream=codec_name,width,height:format=duration',
           '-of', 'json',
-          '-i', inputArg,
+          ...inputArgs,
         ],
         { windowsHide: true, stdio: [rawBuf ? 'pipe' : 'ignore', 'pipe', 'pipe'] },
       );
       const outChunks = [];
       let total = 0;
+      let probeTruncated = false;
       const timer = setTimeout(() => {
         try { child.kill(); } catch { /* ignore */ }
       }, 8000);
       if (rawBuf) writeBufferToChildStdin(child, rawBuf);
       child.stdout.on('data', (c) => {
-        if (total < 1024 * 1024) {
+        if (total + c.length <= 1024 * 1024) {
           outChunks.push(c);
           total += c.length;
+        } else {
+          probeTruncated = true;
         }
       });
       child.on('close', (code) => {
         clearTimeout(timer);
-        if (code !== 0 || outChunks.length === 0) {
+        if (code !== 0 || probeTruncated || outChunks.length === 0) {
           resolve(null);
           return;
         }
@@ -819,7 +930,7 @@ async function probeVideoFrameWithFfmpeg(inputSource) {
         '-hide_banner',
         '-loglevel', 'error',
         '-err_detect', 'ignore_err',
-        '-i', inputArg,
+        ...inputArgs,
         '-frames:v', '1',
         '-vf', 'scale=480:-2',
         '-f', 'image2pipe',
@@ -830,20 +941,34 @@ async function probeVideoFrameWithFfmpeg(inputSource) {
     );
     const chunks = [];
     let total = 0;
+    let thumbTruncated = false;
     const timer = setTimeout(() => {
       try { child.kill(); } catch { /* ignore */ }
     }, 9000);
 
     if (rawBuf) writeBufferToChildStdin(child, rawBuf);
     child.stdout.on('data', (c) => {
-      if (total < 2 * 1024 * 1024) {
+      if (total + c.length <= 2 * 1024 * 1024) {
         chunks.push(c);
         total += c.length;
+      } else {
+        thumbTruncated = true;
       }
     });
-    child.on('close', () => {
+    child.on('close', (code) => {
       clearTimeout(timer);
-      resolve(chunks.length > 0 ? Buffer.concat(chunks) : null);
+      if (code !== 0 || thumbTruncated || chunks.length === 0) {
+        resolve(null);
+        return;
+      }
+      const combined = Buffer.concat(chunks);
+      const validJpeg =
+        combined.length >= 4 &&
+        combined[0] === 0xff &&
+        combined[1] === 0xd8 &&
+        combined[combined.length - 2] === 0xff &&
+        combined[combined.length - 1] === 0xd9;
+      resolve(validJpeg ? combined : null);
     });
     child.on('error', () => {
       clearTimeout(timer);
@@ -869,8 +994,16 @@ async function probeVideoFrameWithFfmpeg(inputSource) {
  */
 async function ffmpegRepairVideoFile(srcPath, dstPath, options = {}) {
   const { ffmpeg } = getEnginePaths();
-  if (!ffmpeg || !srcPath || !fs.existsSync(srcPath)) {
-    return { ok: false, tier: 'none', note: 'FFmpeg unavailable or source missing' };
+  const validSrc = validateLocalMediaFilePath(srcPath);
+  if (!ffmpeg || !validSrc) {
+    return { ok: false, tier: 'none', note: 'FFmpeg unavailable or invalid source path' };
+  }
+  if (!dstPath || typeof dstPath !== 'string' || dstPath.trim().startsWith('-') || dstPath.includes('\0')) {
+    return { ok: false, tier: 'none', note: 'Invalid FFmpeg destination path' };
+  }
+  const srcInputArgs = buildFfmpegInputArgs({ filePath: validSrc });
+  if (!srcInputArgs) {
+    return { ok: false, tier: 'none', note: 'Invalid FFmpeg source path' };
   }
 
   const ext = String(options.extension || path.extname(dstPath).replace(/^\./, '') || 'mp4')
@@ -891,7 +1024,7 @@ async function ffmpegRepairVideoFile(srcPath, dstPath, options = {}) {
       '-loglevel', 'error',
       '-fflags', '+genpts+igndts+discardcorrupt',
       '-err_detect', 'ignore_err',
-      '-i', srcPath,
+      ...srcInputArgs,
       '-c', 'copy',
     ];
     if (isMp4Family) tier1Args.push('-movflags', '+faststart');
@@ -921,7 +1054,7 @@ async function ffmpegRepairVideoFile(srcPath, dstPath, options = {}) {
               '-hide_banner',
               '-loglevel', 'error',
               '-err_detect', 'ignore_err',
-              '-i', srcPath,
+              ...srcInputArgs,
               '-c:v', 'copy',
               '-bsf:v', bsf.filter,
               '-an',
@@ -930,57 +1063,60 @@ async function ffmpegRepairVideoFile(srcPath, dstPath, options = {}) {
             { timeout: 60000 },
           );
           if (extRes.ok && validOut(tmpRaw)) {
-            // 2A: Attempt clean remux merging Annex-B video + salvageable original audio track
-            const remuxWithAudio = await execBinaryText(
-              ffmpeg,
-              [
-                '-y',
-                '-hide_banner',
-                '-loglevel', 'error',
-                '-fflags', '+genpts+igndts+discardcorrupt',
-                '-err_detect', 'ignore_err',
-                '-i', tmpRaw,
-                '-i', srcPath,
-                '-map', '0:v:0',
-                '-map', '1:a:0',
-                '-c:v', 'copy',
-                '-c:a', 'aac',
-                '-b:a', '160k',
-                '-shortest',
-                '-movflags', '+faststart',
-                dstPath,
-              ],
-              { timeout: 60000 },
-            );
-            if (remuxWithAudio.ok && validOut(dstPath)) {
-              return {
-                ok: true,
-                tier: 'tier2-bitstream',
-                note: `FFmpeg Tier 2 extracted raw ${bsf.label} Annex-B video + salvaged audio into clean MP4.`,
-              };
-            }
+            const rawInputArgs = buildFfmpegInputArgs({ filePath: tmpRaw });
+            if (rawInputArgs) {
+              // 2A: Attempt clean remux merging Annex-B video + salvageable original audio track
+              const remuxWithAudio = await execBinaryText(
+                ffmpeg,
+                [
+                  '-y',
+                  '-hide_banner',
+                  '-loglevel', 'error',
+                  '-fflags', '+genpts+igndts+discardcorrupt',
+                  '-err_detect', 'ignore_err',
+                  ...rawInputArgs,
+                  ...srcInputArgs,
+                  '-map', '0:v:0',
+                  '-map', '1:a:0',
+                  '-c:v', 'copy',
+                  '-c:a', 'aac',
+                  '-b:a', '160k',
+                  '-shortest',
+                  '-movflags', '+faststart',
+                  dstPath,
+                ],
+                { timeout: 60000 },
+              );
+              if (remuxWithAudio.ok && validOut(dstPath)) {
+                return {
+                  ok: true,
+                  tier: 'tier2-bitstream',
+                  note: `FFmpeg Tier 2 extracted raw ${bsf.label} Annex-B video + salvaged audio into clean MP4.`,
+                };
+              }
 
-            // 2B: Video-only clean Annex-B remux fallback
-            const remuxRes = await execBinaryText(
-              ffmpeg,
-              [
-                '-y',
-                '-hide_banner',
-                '-loglevel', 'error',
-                '-fflags', '+genpts',
-                '-i', tmpRaw,
-                '-c:v', 'copy',
-                '-movflags', '+faststart',
-                dstPath,
-              ],
-              { timeout: 60000 },
-            );
-            if (remuxRes.ok && validOut(dstPath)) {
-              return {
-                ok: true,
-                tier: 'tier2-bitstream',
-                note: `FFmpeg Tier 2 extracted raw ${bsf.label} Annex-B stream and rebuilt clean MP4 container.`,
-              };
+              // 2B: Video-only clean Annex-B remux fallback
+              const remuxRes = await execBinaryText(
+                ffmpeg,
+                [
+                  '-y',
+                  '-hide_banner',
+                  '-loglevel', 'error',
+                  '-fflags', '+genpts',
+                  ...rawInputArgs,
+                  '-c:v', 'copy',
+                  '-movflags', '+faststart',
+                  dstPath,
+                ],
+                { timeout: 60000 },
+              );
+              if (remuxRes.ok && validOut(dstPath)) {
+                return {
+                  ok: true,
+                  tier: 'tier2-bitstream',
+                  note: `FFmpeg Tier 2 extracted raw ${bsf.label} Annex-B stream and rebuilt clean MP4 container.`,
+                };
+              }
             }
           }
         } finally {
@@ -1006,7 +1142,7 @@ async function ffmpegRepairVideoFile(srcPath, dstPath, options = {}) {
           '-hide_banner',
           '-loglevel', 'error',
           '-err_detect', 'ignore_err',
-          '-i', srcPath,
+          ...srcInputArgs,
           '-frames:v', '1',
           dstPath,
         ],
@@ -1027,7 +1163,7 @@ async function ffmpegRepairVideoFile(srcPath, dstPath, options = {}) {
           '-hide_banner',
           '-loglevel', 'error',
           '-err_detect', 'ignore_err',
-          '-i', srcPath,
+          ...srcInputArgs,
           dstPath,
         ],
         { timeout: 60000 },
@@ -1046,7 +1182,7 @@ async function ffmpegRepairVideoFile(srcPath, dstPath, options = {}) {
         '-loglevel', 'error',
         '-fflags', '+genpts+igndts+discardcorrupt',
         '-err_detect', 'ignore_err',
-        '-i', srcPath,
+        ...srcInputArgs,
         '-c:v', 'libx264',
         '-preset', 'veryfast',
         '-crf', '21',
@@ -1091,6 +1227,8 @@ module.exports = {
   readTskInodeHead,
   identifyBufferHeadCjs,
   runFidentifyPaths,
+  validateLocalMediaFilePath,
+  buildFfmpegInputArgs,
   probeVideoFrameWithFfmpeg,
   ffmpegRepairVideoFile,
 };

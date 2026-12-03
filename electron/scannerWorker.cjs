@@ -51,17 +51,17 @@ function checkOffsetAllocation(absOffset, unallocatedOnly, allocatedBitmaps) {
       const clusterBytes = Math.max(512, bmInfo.clusterBytes || 4096);
       const lcn = Math.floor((absOffset - bmInfo.volStart) / clusterBytes);
       const nextClusterOffset = bmInfo.volStart + (lcn + 1) * clusterBytes;
-      const bIdx = lcn >>> 3;
+      const bIdx = Math.floor(lcn / 8);
       if (bIdx < bmInfo.bitmap.length) {
         if (bmInfo.sectorValidity) {
-          const secIdx = bIdx >>> 9;
-          const vByte = secIdx >>> 3;
-          if (vByte >= bmInfo.sectorValidity.length || (bmInfo.sectorValidity[vByte] & (1 << (secIdx & 7))) === 0) {
+          const secIdx = Math.floor(bIdx / 512);
+          const vByte = Math.floor(secIdx / 8);
+          if (vByte >= bmInfo.sectorValidity.length || (bmInfo.sectorValidity[vByte] & (1 << (secIdx % 8))) === 0) {
             return { allocated: false, verified: false, nextClusterOffset };
           }
         }
         return {
-          allocated: (bmInfo.bitmap[bIdx] & (1 << (lcn & 7))) !== 0,
+          allocated: (bmInfo.bitmap[bIdx] & (1 << (lcn % 8))) !== 0,
           verified: true,
           nextClusterOffset,
         };
@@ -632,7 +632,13 @@ function measureTarFromFd(fd, startOffset, maxEnd, sectorSize = 512, reader = nu
       return pos >= 512 ? { size: pos, truncated: true, sizeEstimated: true } : null;
     }
     const sizeOct = view.toString('ascii', 124, 136).replace(/\0.*$/, '').trim();
-    const entryBytes = parseInt(sizeOct || '0', 8) || 0;
+    if (sizeOct !== '' && !/^[0-7]+$/.test(sizeOct)) {
+      return pos >= 512 ? { size: pos, truncated: true, sizeEstimated: true } : null;
+    }
+    const entryBytes = sizeOct ? parseInt(sizeOct, 8) : 0;
+    if (!Number.isFinite(entryBytes) || entryBytes < 0) {
+      return pos >= 512 ? { size: pos, truncated: true, sizeEstimated: true } : null;
+    }
     const dataBlocks = Math.ceil(entryBytes / 512) * 512;
     pos += 512 + dataBlocks;
   }

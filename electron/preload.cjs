@@ -5,11 +5,21 @@ contextBridge.exposeInMainWorld('desktopBridge', {
   platform: process.platform,
   getPathForFile: (file) => {
     try {
-      return webUtils && typeof webUtils.getPathForFile === 'function'
-        ? webUtils.getPathForFile(file)
-        : file?.path;
+      const resolved =
+        webUtils && typeof webUtils.getPathForFile === 'function'
+          ? webUtils.getPathForFile(file)
+          : '';
+      if (typeof resolved === 'string' && resolved.trim()) {
+        try {
+          ipcRenderer.sendSync('win:authorize-user-file', resolved);
+        } catch {
+          // ignore if running outside active main listener
+        }
+        return resolved;
+      }
+      return '';
     } catch {
-      return file?.path;
+      return '';
     }
   },
   getEngineCapabilities: () => ipcRenderer.invoke('win:get-engine-capabilities'),

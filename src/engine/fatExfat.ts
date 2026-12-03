@@ -174,7 +174,7 @@ function scanFat32Partition(
         const edv = new DataView(entry.buffer, entry.byteOffset, 32);
         const hiCluster = edv.getUint16(20, true);
         const loCluster = edv.getUint16(26, true);
-        const firstCluster = (hiCluster << 16) | loCluster;
+        const firstCluster = ((hiCluster & 0x0fff) * 65536) + loCluster;
         const fileSize = edv.getUint32(28, true);
         const writeTime = edv.getUint16(22, true);
         const writeDate = edv.getUint16(24, true);
@@ -203,7 +203,7 @@ function scanFat32Partition(
         let overwritten = false;
         const firstFatVal = readFatEntry(firstCluster);
 
-        if (firstFatVal !== 0) {
+        if (firstFatVal !== 0 && !isDeletedEntry) {
           let c = firstCluster;
           let rem = fileSize;
           const seenChain = new Set<number>();
@@ -220,10 +220,25 @@ function scanFat32Partition(
             c = next;
           }
           const covered = extents.reduce((s, e) => s + e.length, 0);
-          if (isDeletedEntry || covered < fileSize) overwritten = true;
+          if (covered < fileSize) overwritten = true;
+        } else if (isDeletedEntry && firstFatVal !== 0) {
+          // Deleted entry whose starting cluster was reallocated to an active file:
+          // never walk that active file's FAT chain; retain only remaining unallocated clusters if any.
+          overwritten = true;
+          let rem = fileSize;
+          for (let ci = 0; ci < neededClusters && rem > 0 && extents.length < 4096; ci++) {
+            const c = firstCluster + ci;
+            const take = Math.min(rem, clusterBytes);
+            rem -= take;
+            if (readFatEntry(c) !== 0) continue;
+            const byteOff = dataStart + (c - 2) * clusterBytes;
+            if (byteOff >= volStart && byteOff + take <= disk.length && take > 0) {
+              extents.push({ offset: byteOff, length: take });
+            }
+          }
         } else {
           let rem = fileSize;
-          for (let ci = 0; ci < neededClusters && rem > 0; ci++) {
+          for (let ci = 0; ci < neededClusters && rem > 0 && extents.length < 4096; ci++) {
             const c = firstCluster + ci;
             const byteOff = dataStart + (c - 2) * clusterBytes;
             const take = Math.min(rem, clusterBytes);
@@ -238,9 +253,9 @@ function scanFat32Partition(
           }
         }
 
-        if (extents.length === 0) continue;
+        if (extents.length === 0 && !overwritten) continue;
 
-        const outSize = Math.min(fileSize, 32 * 1024 * 1024);
+        const outSize = extents.length === 0 ? 0 : Math.min(fileSize, 32 * 1024 * 1024);
         const out = new Uint8Array(outSize);
         let writeCursor = 0;
         for (const ext of extents) {
@@ -353,9 +368,9 @@ function scanExfatPartition(
   const isClusterAllocated = (cluster: number): boolean => {
     if (!bitmap || cluster < 2) return false;
     const idx = cluster - 2;
-    const byteIdx = idx >>> 3;
-    if (byteIdx >= bitmap.length) return false;
-    return (bitmap[byteIdx] & (1 << (idx & 7))) !== 0;
+    const byteIdx = Math.floor(idx / 8);
+    if (byteIdx < 0 || byteIdx >= bitmap.length) return false;
+    return (bitmap[byteIdx] & (1 << (idx % 8))) !== 0;
   };
 
   const results: FsDeletedRecord[] = [];

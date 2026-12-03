@@ -184,8 +184,12 @@ function findJpegEndMarkerAware(data: Uint8Array, start: number, maxEnd: number)
     } else {
       if (data[p] === 0xff) {
         const next = data[p + 1];
-        if (next === 0x00 || (next >= 0xd0 && next <= 0xd7) || next === 0xff) {
+        if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
           p += 2;
+          continue;
+        }
+        if (next === 0xff) {
+          p += 1;
           continue;
         }
         if (next === 0xd9) return p + 2;
@@ -273,9 +277,13 @@ function sanitizeJpegEntropyPayload(entropy: Uint8Array): {
       break;
     }
     const next = entropy[i + 1];
-    if (next === 0x00 || next === 0xff) {
-      out.push(0xff, next);
+    if (next === 0x00) {
+      out.push(0xff, 0x00);
       i++;
+      continue;
+    }
+    if (next === 0xff) {
+      out.push(0xff);
       continue;
     }
     if (next >= 0xd0 && next <= 0xd7) {
@@ -388,7 +396,12 @@ export function repairJpegBuffer(
       if (sanitized.trimmedZeros > 0) actions.push(`trimmed ${sanitized.trimmedZeros} B trailing zero slack`);
       if (!info.hasEoi) actions.push('appended missing JPEG EOI (0xFFD9) marker');
     }
-  } else {
+  } else if (
+    info.hasSoi &&
+    (info.hasDqt ||
+      info.hasSof ||
+      (working.length >= 4 && working[2] === 0xff && working[3] >= 0xc0 && working[3] <= 0xfe))
+  ) {
     const hasEoiNow =
       working.length >= 2 &&
       working[working.length - 2] === 0xff &&

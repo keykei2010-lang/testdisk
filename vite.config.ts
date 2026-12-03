@@ -15,6 +15,16 @@ export default defineConfig(({ mode }) => {
       react(),
       tailwindcss(),
       {
+        name: 'dev-csp-react-refresh',
+        apply: 'serve',
+        transformIndexHtml: {
+          order: 'post',
+          handler(html) {
+            return html.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'");
+          },
+        },
+      },
+      {
         name: 'exclude-aistudio-assets',
         configResolved(config) {
           resolvedOutDir = config.build.outDir || 'dist';

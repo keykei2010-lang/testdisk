@@ -589,7 +589,8 @@ function buildDefaultMp4aBoxCjs(sampleRate = 48000, channels = 2) {
   hdr.writeUInt16BE(1, 6);
   hdr.writeUInt16BE(channels, 16);
   hdr.writeUInt16BE(16, 18);
-  hdr.writeUInt32BE((sampleRate << 16) >>> 0, 24);
+  const clampedSr = Math.min(0xffff, Math.max(0, Math.round(Number(sampleRate) || 48000)));
+  hdr.writeUInt32BE((clampedSr * 65536) >>> 0, 24);
   return makeBoxCjs('mp4a', hdr, esds);
 }
 
@@ -606,24 +607,50 @@ function buildTrackBoxCjs({
   stsdEntry,
 }) {
   const duration = samples.length * sampleDelta;
-  const tkhdP = Buffer.alloc(80);
-  tkhdP.writeUInt32BE(trackId, 8);
-  tkhdP.writeUInt32BE(duration >>> 0, 16);
-  if (handlerType === 'soun') tkhdP.writeUInt16BE(0x0100, 32);
-  tkhdP.writeUInt32BE(0x00010000, 36);
-  tkhdP.writeUInt32BE(0x00010000, 52);
-  tkhdP.writeUInt32BE(0x40000000, 68);
-  if (handlerType === 'vide') {
-    tkhdP.writeUInt32BE((width << 16) >>> 0, 72);
-    tkhdP.writeUInt32BE((height << 16) >>> 0, 76);
+  const useV1 = duration > 0xffffffff;
+  let tkhd;
+  if (useV1) {
+    const tkhdP = Buffer.alloc(92);
+    tkhdP.writeUInt32BE(trackId, 16);
+    writeU64BECjs(tkhdP, 24, duration);
+    if (handlerType === 'soun') tkhdP.writeUInt16BE(0x0100, 44);
+    tkhdP.writeUInt32BE(0x00010000, 48);
+    tkhdP.writeUInt32BE(0x00010000, 64);
+    tkhdP.writeUInt32BE(0x40000000, 80);
+    if (handlerType === 'vide') {
+      tkhdP.writeUInt32BE((Math.min(0xffff, Math.max(0, width)) * 65536) >>> 0, 84);
+      tkhdP.writeUInt32BE((Math.min(0xffff, Math.max(0, height)) * 65536) >>> 0, 88);
+    }
+    tkhd = makeFullBoxCjs('tkhd', 1, 3, tkhdP);
+  } else {
+    const tkhdP = Buffer.alloc(80);
+    tkhdP.writeUInt32BE(trackId, 8);
+    tkhdP.writeUInt32BE(duration >>> 0, 16);
+    if (handlerType === 'soun') tkhdP.writeUInt16BE(0x0100, 32);
+    tkhdP.writeUInt32BE(0x00010000, 36);
+    tkhdP.writeUInt32BE(0x00010000, 52);
+    tkhdP.writeUInt32BE(0x40000000, 68);
+    if (handlerType === 'vide') {
+      tkhdP.writeUInt32BE((Math.min(0xffff, Math.max(0, width)) * 65536) >>> 0, 72);
+      tkhdP.writeUInt32BE((Math.min(0xffff, Math.max(0, height)) * 65536) >>> 0, 76);
+    }
+    tkhd = makeFullBoxCjs('tkhd', 0, 3, tkhdP);
   }
-  const tkhd = makeFullBoxCjs('tkhd', 0, 3, tkhdP);
 
-  const mdhdP = Buffer.alloc(20);
-  mdhdP.writeUInt32BE(timescale >>> 0, 8);
-  mdhdP.writeUInt32BE(duration >>> 0, 12);
-  mdhdP.writeUInt16BE(0x55c4, 16);
-  const mdhd = makeFullBoxCjs('mdhd', 0, 0, mdhdP);
+  let mdhd;
+  if (useV1) {
+    const mdhdP = Buffer.alloc(32);
+    mdhdP.writeUInt32BE(timescale >>> 0, 16);
+    writeU64BECjs(mdhdP, 20, duration);
+    mdhdP.writeUInt16BE(0x55c4, 28);
+    mdhd = makeFullBoxCjs('mdhd', 1, 0, mdhdP);
+  } else {
+    const mdhdP = Buffer.alloc(20);
+    mdhdP.writeUInt32BE(timescale >>> 0, 8);
+    mdhdP.writeUInt32BE(duration >>> 0, 12);
+    mdhdP.writeUInt16BE(0x55c4, 16);
+    mdhd = makeFullBoxCjs('mdhd', 0, 0, mdhdP);
+  }
 
   const hdlrP = Buffer.alloc(20 + handlerName.length + 1);
   hdlrP.write(handlerType, 4, 'ascii');
@@ -788,13 +815,24 @@ function repairMp4CoreCjs({ fileSize, openWindow, createOutSink, referenceBuf })
     if (truncatedAt === null) {
       return { ok: false, note: 'MP4 moov index already intact.' };
     }
+    const truncBox = boxes.find((b) => b.offset === truncatedAt);
+    const tailSize = Math.max(truncBox?.headerSize || 8, fileSize - truncatedAt);
+    if (truncBox?.headerSize !== 16 && tailSize > 0xffffffff) {
+      return { ok: false, note: 'Trailing 32-bit ISO BMFF atom exceeds 4 GiB header limit without 64-bit largesize header.' };
+    }
     const { sink, finish } = createOutSink();
     let committed = false;
     try {
       fullWin.copyToSink(sink, 0, fileSize);
-      const fixSz = Buffer.allocUnsafe(4);
-      fixSz.writeUInt32BE(Math.max(8, fileSize - truncatedAt) >>> 0, 0);
-      sink.patchAt(truncatedAt, fixSz);
+      if (truncBox?.headerSize === 16) {
+        const fixSz8 = Buffer.allocUnsafe(8);
+        writeU64BECjs(fixSz8, 0, tailSize);
+        sink.patchAt(truncatedAt + 8, fixSz8);
+      } else {
+        const fixSz = Buffer.allocUnsafe(4);
+        fixSz.writeUInt32BE(tailSize >>> 0, 0);
+        sink.patchAt(truncatedAt, fixSz);
+      }
       committed = true;
       return {
         ok: true,
@@ -813,7 +851,7 @@ function repairMp4CoreCjs({ fileSize, openWindow, createOutSink, referenceBuf })
   let recoveredHeaderless = false;
 
   if (mdatBoxes.length > 0) {
-    if (ftypBox) {
+    if (ftypBox && ftypBox.size <= 1048576) {
       ftypBuf = fullWin.readSlice(ftypBox.offset, ftypBox.size);
     } else {
       ftypBuf = makeBoxCjs('ftyp', Buffer.from('mp42\0\0\0\0mp42isom', 'ascii'));
@@ -1056,57 +1094,80 @@ function repairMp4CoreCjs({ fileSize, openWindow, createOutSink, referenceBuf })
       if (spanVideoHits === 0) {
         const spanLen = span.end - span.start;
         const scanLim = span.start + Math.min(spanLen, 192 * 1024 * 1024);
-        const scOffsets = [];
+        if (!refVideo) {
+          const probeLim = Math.min(scanLim, span.start + 2 * 1024 * 1024);
+          let probeCount = 0;
+          for (let i = span.start; i + 4 <= probeLim && probeCount < 16; i++) {
+            const b0 = win.byteAt(i);
+            if (b0 === 0 && win.byteAt(i + 1) === 0) {
+              const b2 = win.byteAt(i + 2);
+              let scLen = 0;
+              if (b2 === 0 && win.byteAt(i + 3) === 1) scLen = 4;
+              else if (b2 === 1) scLen = 3;
+              if (scLen > 0) {
+                probeCount++;
+                const nb = win.byteAt(i + scLen);
+                if ((nb & 0x80) === 0) {
+                  const ht = (nb >> 1) & 0x3f;
+                  if ((ht === 32 || ht === 33 || ht === 34) && (nb & 0x01) === 0) {
+                    codec = 'hevc';
+                    break;
+                  }
+                }
+                i += scLen - 1;
+              }
+            }
+          }
+        }
+
+        const lenHdr = Buffer.allocUnsafe(4);
+        const MAX_ANNEXB_SAMPLES = 2_000_000;
+        const emitAnnexBNal = (nStart, nEnd) => {
+          const nLen = Math.min(nEnd - nStart, 64 * 1024 * 1024);
+          if (nLen <= 0 || videoSamples.length >= MAX_ANNEXB_SAMPLES) return;
+          const fb = win.byteAt(nStart);
+          if ((fb & 0x80) !== 0) return;
+          lenHdr.writeUInt32BE(nLen >>> 0, 0);
+          sink.write(lenHdr);
+          win.copyToSink(sink, nStart, nLen);
+          if (codec === 'hevc') {
+            const ht = (fb >> 1) & 0x3f;
+            if (ht === 32 && !vps && nLen <= 4096) vps = win.readSlice(nStart, nLen);
+            if (ht === 33 && !sps && nLen <= 4096) sps = win.readSlice(nStart, nLen);
+            if (ht === 34 && !pps && nLen <= 4096) pps = win.readSlice(nStart, nLen);
+            if (ht <= 21) videoSamples.push({ offset: outCursor, size: 4 + nLen, isKey: ht >= 16 && ht <= 21 });
+          } else {
+            const nt = fb & 0x1f;
+            if (nt === 7 && !sps && nLen <= 4096) sps = win.readSlice(nStart, nLen);
+            if (nt === 8 && !pps && nLen <= 4096) pps = win.readSlice(nStart, nLen);
+            if (nt === 5 || nt === 1) videoSamples.push({ offset: outCursor, size: 4 + nLen, isKey: nt === 5 });
+          }
+          outCursor += 4 + nLen;
+        };
+
+        let prevNalStart = -1;
         for (let i = span.start; i + 4 <= scanLim; i++) {
           const b0 = win.byteAt(i);
           if (b0 === 0 && win.byteAt(i + 1) === 0) {
             const b2 = win.byteAt(i + 2);
-            if (b2 === 0 && win.byteAt(i + 3) === 1) {
-              scOffsets.push({ p: i, l: 4 });
-              i += 3;
-            } else if (b2 === 1) {
-              scOffsets.push({ p: i, l: 3 });
-              i += 2;
-            }
-          }
-        }
-        if (scOffsets.length > 0) {
-          if (!refVideo) {
-            for (const sc of scOffsets.slice(0, 16)) {
-              const nb = win.byteAt(sc.p + sc.l);
-              if ((nb & 0x80) === 0) {
-                const ht = (nb >> 1) & 0x3f;
-                if ((ht === 32 || ht === 33 || ht === 34) && (nb & 0x01) === 0) {
-                  codec = 'hevc';
+            let scLen = 0;
+            if (b2 === 0 && win.byteAt(i + 3) === 1) scLen = 4;
+            else if (b2 === 1) scLen = 3;
+            if (scLen > 0) {
+              if (prevNalStart >= 0) {
+                emitAnnexBNal(prevNalStart, i);
+                if (videoSamples.length >= MAX_ANNEXB_SAMPLES) {
+                  prevNalStart = -1;
                   break;
                 }
               }
+              prevNalStart = i + scLen;
+              i += scLen - 1;
             }
           }
-          const lenHdr = Buffer.allocUnsafe(4);
-          for (let idx = 0; idx < scOffsets.length; idx++) {
-            const nStart = scOffsets[idx].p + scOffsets[idx].l;
-            const nEnd = idx + 1 < scOffsets.length ? scOffsets[idx + 1].p : scanLim;
-            const nLen = Math.min(nEnd - nStart, 64 * 1024 * 1024);
-            if (nLen <= 0) continue;
-            lenHdr.writeUInt32BE(nLen >>> 0, 0);
-            sink.write(lenHdr);
-            win.copyToSink(sink, nStart, nLen);
-            const fb = win.byteAt(nStart);
-            if (codec === 'hevc') {
-              const ht = (fb >> 1) & 0x3f;
-              if (ht === 32 && !vps && nLen <= 4096) vps = win.readSlice(nStart, nLen);
-              if (ht === 33 && !sps && nLen <= 4096) sps = win.readSlice(nStart, nLen);
-              if (ht === 34 && !pps && nLen <= 4096) pps = win.readSlice(nStart, nLen);
-              if (ht <= 21) videoSamples.push({ offset: outCursor, size: 4 + nLen, isKey: ht >= 16 && ht <= 21 });
-            } else {
-              const nt = fb & 0x1f;
-              if (nt === 7 && !sps && nLen <= 4096) sps = win.readSlice(nStart, nLen);
-              if (nt === 8 && !pps && nLen <= 4096) pps = win.readSlice(nStart, nLen);
-              if (nt === 5 || nt === 1) videoSamples.push({ offset: outCursor, size: 4 + nLen, isKey: nt === 5 });
-            }
-            outCursor += 4 + nLen;
-          }
+        }
+        if (prevNalStart >= 0 && scanLim > prevNalStart) {
+          emitAnnexBNal(prevNalStart, scanLim);
         }
       }
     }
@@ -1152,16 +1213,30 @@ function repairMp4CoreCjs({ fileSize, openWindow, createOutSink, referenceBuf })
 
     const includeAudio = audioSamples.length > 0;
     const nextTrackId = includeAudio ? 3 : 2;
-    const mvhdP = Buffer.alloc(96);
-    mvhdP.writeUInt32BE(timescale >>> 0, 8);
-    mvhdP.writeUInt32BE(videoDuration >>> 0, 12);
-    mvhdP.writeUInt32BE(0x00010000, 16);
-    mvhdP.writeUInt16BE(0x0100, 20);
-    mvhdP.writeUInt32BE(0x00010000, 32);
-    mvhdP.writeUInt32BE(0x00010000, 48);
-    mvhdP.writeUInt32BE(0x40000000, 64);
-    mvhdP.writeUInt32BE(nextTrackId, 92);
-    const mvhd = makeFullBoxCjs('mvhd', 0, 0, mvhdP);
+    let mvhd;
+    if (videoDuration > 0xffffffff) {
+      const mvhdP = Buffer.alloc(108);
+      mvhdP.writeUInt32BE(timescale >>> 0, 16);
+      writeU64BECjs(mvhdP, 20, videoDuration);
+      mvhdP.writeUInt32BE(0x00010000, 28);
+      mvhdP.writeUInt16BE(0x0100, 32);
+      mvhdP.writeUInt32BE(0x00010000, 44);
+      mvhdP.writeUInt32BE(0x00010000, 60);
+      mvhdP.writeUInt32BE(0x40000000, 76);
+      mvhdP.writeUInt32BE(nextTrackId, 104);
+      mvhd = makeFullBoxCjs('mvhd', 1, 0, mvhdP);
+    } else {
+      const mvhdP = Buffer.alloc(96);
+      mvhdP.writeUInt32BE(timescale >>> 0, 8);
+      mvhdP.writeUInt32BE(videoDuration >>> 0, 12);
+      mvhdP.writeUInt32BE(0x00010000, 16);
+      mvhdP.writeUInt16BE(0x0100, 20);
+      mvhdP.writeUInt32BE(0x00010000, 32);
+      mvhdP.writeUInt32BE(0x00010000, 48);
+      mvhdP.writeUInt32BE(0x40000000, 64);
+      mvhdP.writeUInt32BE(nextTrackId, 92);
+      mvhd = makeFullBoxCjs('mvhd', 0, 0, mvhdP);
+    }
 
     const vidHdr = Buffer.alloc(78);
     vidHdr.writeUInt16BE(1, 6);
@@ -1457,7 +1532,8 @@ function sanitizeJpegEntropyCjs(entropy) {
     if (b !== 0xff) { out.push(b); continue; }
     if (i + 1 >= end) { stuffed++; break; }
     const nx = entropy[i + 1];
-    if (nx === 0x00 || nx === 0xff) { out.push(0xff, nx); i++; continue; }
+    if (nx === 0x00) { out.push(0xff, 0x00); i++; continue; }
+    if (nx === 0xff) { out.push(0xff); continue; }
     if (nx >= 0xd0 && nx <= 0xd7) {
       if (nx - 0xd0 !== expRst) rstFixed++;
       out.push(0xff, 0xd0 + expRst);
@@ -1515,7 +1591,11 @@ function repairJpegBufferCjs(rawBuf, referenceBuf) {
       if (san.trimmedZeros > 0) actions.push(`trimmed ${san.trimmedZeros} B zero slack`);
       if (!info.hasEoi) actions.push('appended EOI (0xFFD9)');
     }
-  } else if (!info.hasEoi) {
+  } else if (
+    !info.hasEoi &&
+    info.hasSoi &&
+    (info.hasDqt || info.hasSof || (working.length >= 4 && working[2] === 0xff && working[3] >= 0xc0 && working[3] <= 0xfe))
+  ) {
     working = Buffer.concat([working, Buffer.from([0xff, 0xd9])]);
     actions.push('appended EOI (0xFFD9)');
   }
@@ -1849,14 +1929,48 @@ function createBufferedSpanReaderCjs(fd, sectorSize, limitBytes, cacheSize = 4 *
  * Uses a 4 MiB sequential sliding cache instead of per-cluster unbuffered syscalls.
  * Leaves intact/complete videos untouched and emits multi-extent reassemblies as separate candidates.
  */
+function buildMergedNonVideoRangesCjs(results) {
+  const raw = results
+    .filter((r) => !['mp4', 'mov', 'm4v', '3gp'].includes(String(r.extensionHint || '').toLowerCase()))
+    .map((r) => ({ start: r.offset || 0, end: (r.offset || 0) + Math.max(512, r.size || 0) }))
+    .sort((a, b) => a.start - b.start);
+  const merged = [];
+  for (const rg of raw) {
+    const prev = merged[merged.length - 1];
+    if (prev && rg.start <= prev.end) {
+      if (rg.end > prev.end) prev.end = rg.end;
+    } else {
+      merged.push({ start: rg.start, end: rg.end });
+    }
+  }
+  return merged;
+}
+
+function isOffsetInsideSortedRangesCjs(off, merged) {
+  let lo = 0;
+  let hi = merged.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const rg = merged[mid];
+    if (off < rg.start) hi = mid - 1;
+    else if (off >= rg.end) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+/**
+ * Streaming fd-based fragmented/interleaved video reassembly after Stage 2 worker carving.
+ * Uses a 4 MiB sequential sliding cache instead of per-cluster unbuffered syscalls.
+ * Leaves intact/complete videos untouched and emits multi-extent reassemblies as separate candidates.
+ */
 function stitchFragmentedVideosFromFdCoreCjs(devicePath, results, limitBytes, blockSize = 4096, options = {}) {
   if (!devicePath || !Array.isArray(results) || results.length === 0) return [];
-  const nonVideoRanges = results
-    .filter((r) => !['mp4', 'mov', 'm4v', '3gp'].includes(String(r.extensionHint || '').toLowerCase()))
-    .map((r) => ({ start: r.offset || 0, end: (r.offset || 0) + Math.max(512, r.size || 0) }));
-  const insideNonVid = (off) => nonVideoRanges.some((rg) => off >= rg.start && off < rg.end);
+  const nonVideoRanges = buildMergedNonVideoRangesCjs(results);
   const existingIds = new Set(results.map((r) => r.id).filter(Boolean));
   const scanState = options.scanState || null;
+  const MAX_STITCH_FRAG1_BYTES = 2 * 1024 * 1024 * 1024;
+  const diagnostics = [];
 
   let fd;
   const stitchedCandidates = [];
@@ -1877,7 +1991,11 @@ function stitchFragmentedVideosFromFdCoreCjs(devicePath, results, limitBytes, bl
 
       const baseOff = entry.offset || 0;
       const declaredSize = entry.size || 0;
-      if (declaredSize < 512 || declaredSize > 512 * 1024 * 1024) continue;
+      if (declaredSize < 512) continue;
+      if (declaredSize > MAX_STITCH_FRAG1_BYTES) {
+        diagnostics.push(`Skipped video stitch on oversized candidate (${Math.round(declaredSize / (1024 * 1024))} MiB > 2 GiB limit)`);
+        continue;
+      }
       const declaredEnd = Math.min(limitBytes, baseOff + declaredSize);
 
       if (hasCompleteMoovInSpanCjs(fd, baseOff, declaredEnd, sectorSize)) {
@@ -1889,8 +2007,13 @@ function stitchFragmentedVideosFromFdCoreCjs(devicePath, results, limitBytes, bl
       let interrupted = false;
 
       for (let pos = baseOff + step; pos + step <= declaredEnd; pos += step) {
-        if (insideNonVid(pos)) { interrupted = true; break; }
+        if (isOffsetInsideSortedRangesCjs(pos, nonVideoRanges)) { interrupted = true; break; }
         const rd = reader.readSlice(pos, step);
+        if (rd.error) {
+          diagnostics.push(`Video stitch read error @ ${pos}: ${rd.error.code || rd.error.message}`);
+          interrupted = true;
+          break;
+        }
         const slice = rd.slice;
         const n = slice.length;
         if (n < 64) { interrupted = true; break; }
@@ -1915,12 +2038,13 @@ function stitchFragmentedVideosFromFdCoreCjs(devicePath, results, limitBytes, bl
 
       let badReadStreak = 0;
       for (let pos = searchStart; pos + step <= searchEnd; pos += step) {
-        if (insideNonVid(pos)) {
+        if (isOffsetInsideSortedRangesCjs(pos, nonVideoRanges)) {
           if (activeStart !== -1) { runs.push({ offset: activeStart, length: activeEnd - activeStart }); activeStart = -1; }
           continue;
         }
         const rd = reader.readSlice(pos, step);
         if (rd.error) {
+          diagnostics.push(`Video stitch continuation read error @ ${pos}: ${rd.error.code || rd.error.message}`);
           if (FATAL_IO_ERRNOS && FATAL_IO_ERRNOS.has(rd.error.code)) break;
           if (activeStart !== -1) {
             runs.push({ offset: activeStart, length: activeEnd - activeStart });
@@ -1994,12 +2118,15 @@ function stitchFragmentedVideosFromFdCoreCjs(devicePath, results, limitBytes, bl
         stitchedCandidates.push(stitchedEntry);
       }
     }
-  } catch {
-    // ignore read error on closing handle
+  } catch (err) {
+    diagnostics.push(`Video stitching aborted: ${err?.message || String(err)}`);
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch { /* ignore */ }
     }
+  }
+  if (diagnostics.length > 0) {
+    stitchedCandidates.warning = diagnostics[0];
   }
   return stitchedCandidates;
 }
@@ -2010,11 +2137,10 @@ function stitchFragmentedVideosFromFdCjs(devicePath, results, limitBytes, blockS
 
 async function stitchFragmentedVideosFromFdAsyncCjs(devicePath, results, limitBytes, blockSize = 4096, scanState = null) {
   if (!devicePath || !Array.isArray(results) || results.length === 0) return [];
-  const nonVideoRanges = results
-    .filter((r) => !['mp4', 'mov', 'm4v', '3gp'].includes(String(r.extensionHint || '').toLowerCase()))
-    .map((r) => ({ start: r.offset || 0, end: (r.offset || 0) + Math.max(512, r.size || 0) }));
-  const insideNonVid = (off) => nonVideoRanges.some((rg) => off >= rg.start && off < rg.end);
+  const nonVideoRanges = buildMergedNonVideoRangesCjs(results);
   const existingIds = new Set(results.map((r) => r.id).filter(Boolean));
+  const MAX_STITCH_FRAG1_BYTES = 2 * 1024 * 1024 * 1024;
+  const diagnostics = [];
 
   let fd;
   const stitchedCandidates = [];
@@ -2041,7 +2167,11 @@ async function stitchFragmentedVideosFromFdAsyncCjs(devicePath, results, limitBy
 
       const baseOff = entry.offset || 0;
       const declaredSize = entry.size || 0;
-      if (declaredSize < 512 || declaredSize > 512 * 1024 * 1024) continue;
+      if (declaredSize < 512) continue;
+      if (declaredSize > MAX_STITCH_FRAG1_BYTES) {
+        diagnostics.push(`Skipped video stitch on oversized candidate (${Math.round(declaredSize / (1024 * 1024))} MiB > 2 GiB limit)`);
+        continue;
+      }
       const declaredEnd = Math.min(limitBytes, baseOff + declaredSize);
 
       if (hasCompleteMoovInSpanCjs(fd, baseOff, declaredEnd, sectorSize)) {
@@ -2058,8 +2188,13 @@ async function stitchFragmentedVideosFromFdAsyncCjs(devicePath, results, limitBy
           await new Promise((r) => setImmediate(r));
           if (scanState?.cancelled) break;
         }
-        if (insideNonVid(pos)) { interrupted = true; break; }
+        if (isOffsetInsideSortedRangesCjs(pos, nonVideoRanges)) { interrupted = true; break; }
         const rd = reader.readSlice(pos, step);
+        if (rd.error) {
+          diagnostics.push(`Video stitch read error @ ${pos}: ${rd.error.code || rd.error.message}`);
+          interrupted = true;
+          break;
+        }
         const slice = rd.slice;
         const n = slice.length;
         if (n < 64) { interrupted = true; break; }
@@ -2090,12 +2225,13 @@ async function stitchFragmentedVideosFromFdAsyncCjs(devicePath, results, limitBy
           await new Promise((r) => setImmediate(r));
           if (scanState?.cancelled) break;
         }
-        if (insideNonVid(pos)) {
+        if (isOffsetInsideSortedRangesCjs(pos, nonVideoRanges)) {
           if (activeStart !== -1) { runs.push({ offset: activeStart, length: activeEnd - activeStart }); activeStart = -1; }
           continue;
         }
         const rd = reader.readSlice(pos, step);
         if (rd.error) {
+          diagnostics.push(`Video stitch continuation read error @ ${pos}: ${rd.error.code || rd.error.message}`);
           if (FATAL_IO_ERRNOS && FATAL_IO_ERRNOS.has(rd.error.code)) break;
           if (activeStart !== -1) {
             runs.push({ offset: activeStart, length: activeEnd - activeStart });
@@ -2170,12 +2306,15 @@ async function stitchFragmentedVideosFromFdAsyncCjs(devicePath, results, limitBy
       }
       await new Promise((r) => setImmediate(r));
     }
-  } catch {
-    // ignore read error on closing handle
+  } catch (err) {
+    diagnostics.push(`Video stitching aborted: ${err?.message || String(err)}`);
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch { /* ignore */ }
     }
+  }
+  if (diagnostics.length > 0) {
+    stitchedCandidates.warning = diagnostics[0];
   }
   return stitchedCandidates;
 }

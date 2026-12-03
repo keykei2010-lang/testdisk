@@ -389,12 +389,16 @@ export function analyzeDiskImage(
   const parseGptAtOffset = (hdrOff: number, sourceLabel: 'primary' | 'backup'): boolean => {
     if (hdrOff < 0 || hdrOff + 512 > disk.length) return false;
     if (ascii(disk, hdrOff, 8) !== 'EFI PART') return false;
-    isGpt = true;
     const revRaw = u32le(disk, hdrOff + 8);
     const revision = `${revRaw >>> 16}.${revRaw & 0xffff}`;
     const headerSize = u32le(disk, hdrOff + 12);
     const headerCrcStored = u32le(disk, hdrOff + 16);
-    const headerCopy = disk.slice(hdrOff, hdrOff + Math.min(headerSize || 92, 512));
+    const headerSizeValid = headerSize >= 92 && headerSize <= 512 && hdrOff + headerSize <= disk.length;
+    if (!headerSizeValid) {
+      warnings.push('GPT Header size field is invalid (< 92 or > 512 bytes).');
+      return false;
+    }
+    const headerCopy = disk.slice(hdrOff, hdrOff + headerSize);
     headerCopy[16] = 0;
     headerCopy[17] = 0;
     headerCopy[18] = 0;
@@ -425,6 +429,7 @@ export function analyzeDiskImage(
     if (sourceLabel === 'primary' && !headerCrcValid) {
       return false;
     }
+    isGpt = true;
 
     gptHeader = {
       signatureValid: true,
@@ -493,18 +498,21 @@ export function analyzeDiskImage(
     if (backupHdrOff > 512) {
       parseGptAtOffset(backupHdrOff, 'backup');
     }
-    if (isGpt && !gptHeader && ascii(disk, 512, 8) === 'EFI PART') {
+    const primaryHdrSize = disk.length >= 1024 ? u32le(disk, 512 + 12) : 0;
+    if (!gptHeader && ascii(disk, 512, 8) === 'EFI PART' && primaryHdrSize >= 92 && primaryHdrSize <= 512) {
+      isGpt = true;
       // Primary GPT had corrupt CRC and no valid backup GPT was present; keep primary parse with warning
       const revRaw = u32le(disk, 512 + 8);
       const revision = `${revRaw >>> 16}.${revRaw & 0xffff}`;
-      const headerSize = u32le(disk, 512 + 12);
+      const headerSize = primaryHdrSize;
       const headerCrcStored = u32le(disk, 512 + 16);
-      const headerCopy = disk.slice(512, 512 + Math.min(headerSize || 92, 512));
+      const headerCopy = disk.slice(512, 512 + headerSize);
       headerCopy[16] = 0;
       headerCopy[17] = 0;
       headerCopy[18] = 0;
       headerCopy[19] = 0;
       const headerCrcComputed = computeCrc32(headerCopy);
+      const headerCrcValid = headerCrcStored === headerCrcComputed;
       const tableOffset = u64le(disk, 512 + 72) * sectorSize;
       const numPartitionEntries = u32le(disk, 512 + 80);
       const sizeOfPartitionEntry = u32le(disk, 512 + 84);
@@ -520,7 +528,7 @@ export function analyzeDiskImage(
         headerSize,
         headerCrcStored,
         headerCrcComputed,
-        headerCrcValid: headerCrcStored === headerCrcComputed,
+        headerCrcValid,
         currentLba: u64le(disk, 512 + 24),
         backupLba: u64le(disk, 512 + 32),
         firstUsableLba: u64le(disk, 512 + 40),
@@ -668,7 +676,7 @@ export function analyzeDiskImage(
     );
   }
 
-  const arch: PartitionArch = isGpt
+  const arch: PartitionArch = isGpt && Boolean(gptHeader)
     ? 'EFI GPT'
     : mbrSigValid && mbrEntries.length > 0
       ? 'Intel/MBR'
@@ -755,7 +763,8 @@ export function writeMbrPartitionTable(
   const view = new DataView(patched.buffer);
   sorted.forEach((part, idx) => {
     const off = 0x1be + idx * 16;
-    const sysInd = parseInt(part.typeCode, 16) || 0x83;
+    const parsedType = Number.parseInt(part.typeCode, 16);
+    const sysInd = Number.isNaN(parsedType) ? 0x83 : parsedType;
     patched[off] = part.bootable ? 0x80 : 0x00;
     patched[off + 1] = 0xfe;
     patched[off + 2] = 0xff;

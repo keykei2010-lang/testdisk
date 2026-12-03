@@ -568,7 +568,7 @@ function buildHvcCBox(
   return makeBox('hvcC', body);
 }
 
-function buildDefaultMp4aBox(sampleRate = 48000, channels = 2): Uint8Array {
+export function buildDefaultMp4aBox(sampleRate = 48000, channels = 2): Uint8Array {
   const srIndexTable = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
   ];
@@ -589,7 +589,8 @@ function buildDefaultMp4aBox(sampleRate = 48000, channels = 2): Uint8Array {
   writeU16BE(mp4aHeader, 6, 1);
   writeU16BE(mp4aHeader, 16, channels);
   writeU16BE(mp4aHeader, 18, 16);
-  writeU32BE(mp4aHeader, 24, (sampleRate << 16) >>> 0);
+  const clampedSr = Math.min(0xffff, Math.max(0, Math.round(sampleRate || 48000)));
+  writeU32BE(mp4aHeader, 24, (clampedSr * 65536) >>> 0);
   return makeBox('mp4a', mp4aHeader, esds);
 }
 
@@ -881,96 +882,114 @@ function scanMdatMediaSamples(
     };
   }
 
-  // Strategy 2: Annex-B start codes (00 00 00 01 or 00 00 01) for H.264 and HEVC -> AVCC/HVCC
-  const startCodeOffsets: { scPos: number; scLen: number }[] = [];
-  for (let i = 0; i + 4 <= payload.length; i++) {
-    if (payload[i] === 0 && payload[i + 1] === 0 && payload[i + 2] === 0 && payload[i + 3] === 1) {
-      startCodeOffsets.push({ scPos: i, scLen: 4 });
-      i += 3;
-    } else if (payload[i] === 0 && payload[i + 1] === 0 && payload[i + 2] === 1) {
-      startCodeOffsets.push({ scPos: i, scLen: 3 });
-      i += 2;
+  // Strategy 2: Annex-B start codes (00 00 00 01 or 00 00 01) streamed without retaining full offset arrays
+  let abCodec: 'h264' | 'hevc' = preferredCodec ?? 'h264';
+  if (!preferredCodec) {
+    const probeLim = Math.min(payload.length, 2 * 1024 * 1024);
+    let probeCount = 0;
+    for (let i = 0; i + 4 <= probeLim && probeCount < 16; i++) {
+      if (payload[i] === 0 && payload[i + 1] === 0) {
+        let scLen = 0;
+        if (payload[i + 2] === 0 && payload[i + 3] === 1) scLen = 4;
+        else if (payload[i + 2] === 1) scLen = 3;
+        if (scLen > 0) {
+          probeCount++;
+          const b0 = payload[i + scLen];
+          if (b0 !== undefined && (b0 & 0x80) === 0) {
+            const ht = (b0 >> 1) & 0x3f;
+            if ((ht === 32 || ht === 33 || ht === 34) && (b0 & 0x01) === 0) {
+              abCodec = 'hevc';
+              break;
+            }
+          }
+          i += scLen - 1;
+        }
+      }
     }
   }
 
-  if (startCodeOffsets.length > 0) {
-    const abChunks: Uint8Array[] = [];
-    const abSamples: TrackSample[] = [];
-    let abCursor = 0;
+  const abChunks: Uint8Array[] = [];
+  const abSamples: TrackSample[] = [];
+  let abCursor = 0;
+  const MAX_ANNEXB_SAMPLES = 2_000_000;
+  const pushAnnexBNal = (nalStart: number, nalEnd: number) => {
+    if (nalEnd <= nalStart || abSamples.length >= MAX_ANNEXB_SAMPLES) return;
+    const nalBody = payload.subarray(nalStart, nalEnd);
+    if ((nalBody[0] & 0x80) !== 0) return;
+    const boxedNal = new Uint8Array(4 + nalBody.length);
+    writeU32BE(boxedNal, 0, nalBody.length);
+    boxedNal.set(nalBody, 4);
+    abChunks.push(boxedNal);
 
-    let abCodec: 'h264' | 'hevc' = preferredCodec ?? 'h264';
-    if (!preferredCodec) {
-      for (const sc of startCodeOffsets.slice(0, 16)) {
-        const b0 = payload[sc.scPos + sc.scLen];
-        if (b0 !== undefined && (b0 & 0x80) === 0) {
-          const ht = (b0 >> 1) & 0x3f;
-          if ((ht === 32 || ht === 33 || ht === 34) && (b0 & 0x01) === 0) {
-            abCodec = 'hevc';
+    if (abCodec === 'hevc') {
+      const ht = (nalBody[0] >> 1) & 0x3f;
+      if (ht === 32 && !vps && nalBody.length <= 4096) vps = nalBody.slice();
+      if (ht === 33 && !sps && nalBody.length <= 4096) sps = nalBody.slice();
+      if (ht === 34 && !pps && nalBody.length <= 4096) pps = nalBody.slice();
+      if (ht <= 21) {
+        abSamples.push({
+          offset: abCursor,
+          size: boxedNal.length,
+          isKey: ht >= 16 && ht <= 21,
+        });
+      }
+    } else {
+      const nt = nalBody[0] & 0x1f;
+      if (nt === 7 && !sps && nalBody.length <= 4096) sps = nalBody.slice();
+      if (nt === 8 && !pps && nalBody.length <= 4096) pps = nalBody.slice();
+      if (nt === 5 || nt === 1) {
+        abSamples.push({
+          offset: abCursor,
+          size: boxedNal.length,
+          isKey: nt === 5,
+        });
+      }
+    }
+    abCursor += boxedNal.length;
+  };
+
+  let prevNalStart = -1;
+  for (let i = 0; i + 4 <= payload.length; i++) {
+    if (payload[i] === 0 && payload[i + 1] === 0) {
+      let scLen = 0;
+      if (payload[i + 2] === 0 && payload[i + 3] === 1) scLen = 4;
+      else if (payload[i + 2] === 1) scLen = 3;
+      if (scLen > 0) {
+        if (prevNalStart >= 0) {
+          pushAnnexBNal(prevNalStart, i);
+          if (abSamples.length >= MAX_ANNEXB_SAMPLES) {
+            prevNalStart = -1;
             break;
           }
         }
+        prevNalStart = i + scLen;
+        i += scLen - 1;
       }
     }
+  }
+  if (prevNalStart >= 0 && payload.length > prevNalStart) {
+    pushAnnexBNal(prevNalStart, payload.length);
+  }
 
-    for (let idx = 0; idx < startCodeOffsets.length; idx++) {
-      const { scPos, scLen } = startCodeOffsets[idx];
-      const nalStart = scPos + scLen;
-      const nalEnd =
-        idx + 1 < startCodeOffsets.length ? startCodeOffsets[idx + 1].scPos : payload.length;
-      if (nalEnd <= nalStart) continue;
-      const nalBody = payload.subarray(nalStart, nalEnd);
-      const boxedNal = new Uint8Array(4 + nalBody.length);
-      writeU32BE(boxedNal, 0, nalBody.length);
-      boxedNal.set(nalBody, 4);
-      abChunks.push(boxedNal);
-
-      if (abCodec === 'hevc') {
-        const ht = (nalBody[0] >> 1) & 0x3f;
-        if (ht === 32 && !vps) vps = nalBody.slice();
-        if (ht === 33 && !sps) sps = nalBody.slice();
-        if (ht === 34 && !pps) pps = nalBody.slice();
-        if (ht <= 21) {
-          abSamples.push({
-            offset: abCursor,
-            size: boxedNal.length,
-            isKey: ht >= 16 && ht <= 21,
-          });
-        }
-      } else {
-        const nt = nalBody[0] & 0x1f;
-        if (nt === 7 && !sps) sps = nalBody.slice();
-        if (nt === 8 && !pps) pps = nalBody.slice();
-        if (nt === 5 || nt === 1) {
-          abSamples.push({
-            offset: abCursor,
-            size: boxedNal.length,
-            isKey: nt === 5,
-          });
-        }
-      }
-      abCursor += boxedNal.length;
+  if (abSamples.length > 0) {
+    const avccPayload = new Uint8Array(abCursor);
+    let w = 0;
+    for (const c of abChunks) {
+      avccPayload.set(c, w);
+      w += c.length;
     }
-
-    if (abSamples.length > 0) {
-      const avccPayload = new Uint8Array(abCursor);
-      let w = 0;
-      for (const c of abChunks) {
-        avccPayload.set(c, w);
-        w += c.length;
-      }
-      return {
-        codec: abCodec,
-        avccPayload,
-        videoSamples: abSamples,
-        audioSamples: [],
-        vps,
-        sps,
-        pps,
-        detectedAudioSampleRate,
-        detectedAudioChannels,
-        rawAudioIsPcm,
-      };
-    }
+    return {
+      codec: abCodec,
+      avccPayload,
+      videoSamples: abSamples,
+      audioSamples: [],
+      vps,
+      sps,
+      pps,
+      detectedAudioSampleRate,
+      detectedAudioChannels,
+      rawAudioIsPcm,
+    };
   }
 
   return {
@@ -1034,7 +1053,7 @@ function findHeaderlessStreamStart(buf: Uint8Array, preferredCodec?: 'h264' | 'h
   return -1;
 }
 
-function buildTrackBox(params: {
+export function buildTrackBox(params: {
   trackId: number;
   handlerType: 'vide' | 'soun';
   handlerName: string;
@@ -1059,25 +1078,51 @@ function buildTrackBox(params: {
     stsdEntry,
   } = params;
   const duration = samples.length * sampleDelta;
+  const useV1 = duration > 0xffffffff;
 
-  const tkhdPayload = new Uint8Array(80);
-  writeU32BE(tkhdPayload, 8, trackId);
-  writeU32BE(tkhdPayload, 16, duration);
-  if (handlerType === 'soun') writeU16BE(tkhdPayload, 32, 0x0100);
-  writeU32BE(tkhdPayload, 36, 0x00010000);
-  writeU32BE(tkhdPayload, 52, 0x00010000);
-  writeU32BE(tkhdPayload, 68, 0x40000000);
-  if (handlerType === 'vide') {
-    writeU32BE(tkhdPayload, 72, width << 16);
-    writeU32BE(tkhdPayload, 76, height << 16);
+  let tkhd: Uint8Array;
+  if (useV1) {
+    const tkhdPayload = new Uint8Array(92);
+    writeU32BE(tkhdPayload, 16, trackId);
+    writeU64BE(tkhdPayload, 24, duration);
+    if (handlerType === 'soun') writeU16BE(tkhdPayload, 44, 0x0100);
+    writeU32BE(tkhdPayload, 48, 0x00010000);
+    writeU32BE(tkhdPayload, 64, 0x00010000);
+    writeU32BE(tkhdPayload, 80, 0x40000000);
+    if (handlerType === 'vide') {
+      writeU32BE(tkhdPayload, 84, (Math.min(0xffff, Math.max(0, width)) * 65536) >>> 0);
+      writeU32BE(tkhdPayload, 88, (Math.min(0xffff, Math.max(0, height)) * 65536) >>> 0);
+    }
+    tkhd = makeFullBox('tkhd', 1, 3, tkhdPayload);
+  } else {
+    const tkhdPayload = new Uint8Array(80);
+    writeU32BE(tkhdPayload, 8, trackId);
+    writeU32BE(tkhdPayload, 16, duration);
+    if (handlerType === 'soun') writeU16BE(tkhdPayload, 32, 0x0100);
+    writeU32BE(tkhdPayload, 36, 0x00010000);
+    writeU32BE(tkhdPayload, 52, 0x00010000);
+    writeU32BE(tkhdPayload, 68, 0x40000000);
+    if (handlerType === 'vide') {
+      writeU32BE(tkhdPayload, 72, (Math.min(0xffff, Math.max(0, width)) * 65536) >>> 0);
+      writeU32BE(tkhdPayload, 76, (Math.min(0xffff, Math.max(0, height)) * 65536) >>> 0);
+    }
+    tkhd = makeFullBox('tkhd', 0, 3, tkhdPayload);
   }
-  const tkhd = makeFullBox('tkhd', 0, 3, tkhdPayload);
 
-  const mdhdPayload = new Uint8Array(20);
-  writeU32BE(mdhdPayload, 8, timescale);
-  writeU32BE(mdhdPayload, 12, duration);
-  writeU16BE(mdhdPayload, 16, 0x55c4);
-  const mdhd = makeFullBox('mdhd', 0, 0, mdhdPayload);
+  let mdhd: Uint8Array;
+  if (useV1) {
+    const mdhdPayload = new Uint8Array(32);
+    writeU32BE(mdhdPayload, 16, timescale);
+    writeU64BE(mdhdPayload, 20, duration);
+    writeU16BE(mdhdPayload, 28, 0x55c4);
+    mdhd = makeFullBox('mdhd', 1, 0, mdhdPayload);
+  } else {
+    const mdhdPayload = new Uint8Array(20);
+    writeU32BE(mdhdPayload, 8, timescale);
+    writeU32BE(mdhdPayload, 12, duration);
+    writeU16BE(mdhdPayload, 16, 0x55c4);
+    mdhd = makeFullBox('mdhd', 0, 0, mdhdPayload);
+  }
 
   const hdlrPayload = new Uint8Array(20 + handlerName.length + 1);
   hdlrPayload.set(asciiBytes(handlerType), 4);
@@ -1293,8 +1338,21 @@ export function rebuildMp4WithMoov(
 
   if (hasMoov) {
     if (truncatedAt !== null) {
+      const truncBox = boxes.find((b) => b.offset === truncatedAt);
+      const tailSize = Math.max(truncBox?.headerSize ?? 8, brokenBytes.length - truncatedAt);
+      if (truncBox?.headerSize !== 16 && tailSize > 0xffffffff) {
+        return {
+          repaired: false,
+          data: brokenBytes,
+          note: 'Trailing 32-bit ISO BMFF atom exceeds 4 GiB header limit without 64-bit largesize header.',
+        };
+      }
       const patched = brokenBytes.slice();
-      writeU32BE(patched, truncatedAt, Math.max(8, patched.length - truncatedAt));
+      if (truncBox?.headerSize === 16) {
+        writeU64BE(patched, truncatedAt + 8, tailSize);
+      } else {
+        writeU32BE(patched, truncatedAt, tailSize);
+      }
       return {
         repaired: true,
         data: patched,
@@ -1373,13 +1431,21 @@ export function rebuildMp4WithMoov(
 
   if (scanned.videoSamples.length === 0 || !configBox) {
     if (truncatedAt !== null) {
-      const patched = brokenBytes.slice();
-      writeU32BE(patched, truncatedAt, Math.max(8, patched.length - truncatedAt));
-      return {
-        repaired: true,
-        data: patched,
-        note: 'Reorganized ISO BMFF atom sizes and patched truncated mdat container length.',
-      };
+      const truncBox = boxes.find((b) => b.offset === truncatedAt);
+      const tailSize = Math.max(truncBox?.headerSize ?? 8, brokenBytes.length - truncatedAt);
+      if (truncBox?.headerSize === 16 || tailSize <= 0xffffffff) {
+        const patched = brokenBytes.slice();
+        if (truncBox?.headerSize === 16) {
+          writeU64BE(patched, truncatedAt + 8, tailSize);
+        } else {
+          writeU32BE(patched, truncatedAt, tailSize);
+        }
+        return {
+          repaired: true,
+          data: patched,
+          note: 'Reorganized ISO BMFF atom sizes and patched truncated mdat container length.',
+        };
+      }
     }
     return {
       repaired: false,
@@ -1423,16 +1489,30 @@ export function rebuildMp4WithMoov(
   const includeAudio = scanned.audioSamples.length > 0;
   const nextTrackId = includeAudio ? 3 : 2;
 
-  const mvhdPayload = new Uint8Array(96);
-  writeU32BE(mvhdPayload, 8, timescale);
-  writeU32BE(mvhdPayload, 12, videoDuration);
-  writeU32BE(mvhdPayload, 16, 0x00010000);
-  writeU16BE(mvhdPayload, 20, 0x0100);
-  writeU32BE(mvhdPayload, 32, 0x00010000);
-  writeU32BE(mvhdPayload, 48, 0x00010000);
-  writeU32BE(mvhdPayload, 64, 0x40000000);
-  writeU32BE(mvhdPayload, 92, nextTrackId);
-  const mvhd = makeFullBox('mvhd', 0, 0, mvhdPayload);
+  let mvhd: Uint8Array;
+  if (videoDuration > 0xffffffff) {
+    const mvhdPayload = new Uint8Array(108);
+    writeU32BE(mvhdPayload, 16, timescale);
+    writeU64BE(mvhdPayload, 20, videoDuration);
+    writeU32BE(mvhdPayload, 28, 0x00010000);
+    writeU16BE(mvhdPayload, 32, 0x0100);
+    writeU32BE(mvhdPayload, 44, 0x00010000);
+    writeU32BE(mvhdPayload, 60, 0x00010000);
+    writeU32BE(mvhdPayload, 76, 0x40000000);
+    writeU32BE(mvhdPayload, 104, nextTrackId);
+    mvhd = makeFullBox('mvhd', 1, 0, mvhdPayload);
+  } else {
+    const mvhdPayload = new Uint8Array(96);
+    writeU32BE(mvhdPayload, 8, timescale);
+    writeU32BE(mvhdPayload, 12, videoDuration);
+    writeU32BE(mvhdPayload, 16, 0x00010000);
+    writeU16BE(mvhdPayload, 20, 0x0100);
+    writeU32BE(mvhdPayload, 32, 0x00010000);
+    writeU32BE(mvhdPayload, 48, 0x00010000);
+    writeU32BE(mvhdPayload, 64, 0x40000000);
+    writeU32BE(mvhdPayload, 92, nextTrackId);
+    mvhd = makeFullBox('mvhd', 0, 0, mvhdPayload);
+  }
 
   const vidHeader = new Uint8Array(78);
   writeU16BE(vidHeader, 6, 1);

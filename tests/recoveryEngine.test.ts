@@ -6,9 +6,9 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { buildSampleDiskImage } from '../src/engine/sampleDisk';
 import { analyzeDiskImage, writeMbrPartitionTable } from '../src/engine/partitions';
-import { scanNtfsMftRecordsInBuffer } from '../src/engine/ntfsMft';
+import { decodeNtfsRunlist, scanNtfsMftRecordsInBuffer } from '../src/engine/ntfsMft';
 import { scanFatAndExfatDeletedInBuffer } from '../src/engine/fatExfat';
-import { carveDiskBuffer, FILE_FORMATS, identifyBuffer } from '../src/engine/signatures';
+import { carveDiskBuffer, carveDiskBufferAsync, FILE_FORMATS, identifyBuffer } from '../src/engine/signatures';
 import { computeCrc32 } from '../src/engine/crc32';
 import {
   appendFilenameSuffix,
@@ -33,6 +33,8 @@ import { buildFolderTreeForPartition } from '../src/engine/folderTree';
 import { ExplorerFileItem, itemMatchesNode } from '../src/engine/explorerTypes';
 import { parseUsnJournalBuffer, USN_REASON_FILE_DELETE } from '../src/engine/ntfsJournal';
 import {
+  buildDefaultMp4aBox,
+  buildTrackBox,
   inspectMp4Health,
   parseH264SpsDimensions,
   rebuildMp4WithMoov,
@@ -42,9 +44,11 @@ import { sortWindowsDrivesLikeThisPc, WindowsDriveInfo } from '../src/engine/des
 import { computeContentFingerprint } from '../src/engine/recoveryHealth';
 import {
   closeTruncatedXmlOrHtml,
+  repairNonMediaBuffer,
   repairStructuredTextBuffer,
   repairZipContainerBuffer,
 } from '../src/engine/documentRepair';
+import { parseValidatedScanSessionJson } from '../src/engine/sessionValidation';
 import {
   clearPreviewCache,
   fetchPreviewBytes,
@@ -1309,7 +1313,15 @@ test('non-contiguous / interleaved MP4 fragments interrupted by JPEG photo are s
   disk.set(jpgPhoto, 1024);
   disk.set(frag2Frames, 2048);
 
-  const carved = carveDiskBuffer(disk, { startByte: 0, endByte: disk.length, blockSize: 512 });
+  const defaultFmtSet = new Set(FILE_FORMATS.filter((f) => f.enableByDefault).map((f) => f.id));
+  const carved = carveDiskBuffer(disk, {
+    startByte: 0,
+    endByte: disk.length,
+    blockSize: 512,
+    paranoid: true,
+    keepCorrupted: true,
+    enabledFormats: defaultFmtSet,
+  });
   const carvedJpg = carved.find((c) => c.extension === 'jpg');
   assert.ok(carvedJpg, 'Expected interleaved JPEG to still be carved');
 
@@ -1532,7 +1544,14 @@ test('scannerWorker & signatures: sizeEstimated cursors advance by step so adjac
   ]);
   jpg.copy(disk, 1024);
 
-  const tsCarved = carveDiskBuffer(new Uint8Array(disk), { startByte: 0, endByte: disk.length, blockSize: 512 });
+  const tsCarved = carveDiskBuffer(new Uint8Array(disk), {
+    startByte: 0,
+    endByte: disk.length,
+    blockSize: 512,
+    paranoid: true,
+    keepCorrupted: true,
+    enabledFormats: new Set(FILE_FORMATS.filter((f) => f.enableByDefault).map((f) => f.id)),
+  });
   const tsRtf = tsCarved.find((c) => c.extension === 'rtf');
   const tsJpg = tsCarved.find((c) => c.extension === 'jpg');
   assert.ok(tsRtf && tsRtf.sizeEstimated === true && tsRtf.status === 'OK_TRUNCATED');
@@ -1965,7 +1984,7 @@ test('third-audit regressions: lost partitions IPC + sparse probe + early EOF + 
       emit: (m: unknown) => workerMsgs.push(m),
     });
     assert.equal(resWorker.earlyEof, true);
-    assert.ok(workerMsgs.some((m: { type?: string }) => m.type === 'error'));
+    assert.ok(workerMsgs.some((m) => (m as { type?: string }).type === 'error'));
 
     // 3: Simulated EIO on $Bitmap middle sector keeps sectorValidity false and prevents marking unverified clusters as free
     const ntfsMapImg = Buffer.alloc(64 * 1024);
@@ -2039,7 +2058,7 @@ test('third-audit regressions: lost partitions IPC + sparse probe + early EOF + 
         err.code = 'EIO';
         throw err;
       }
-      return origReadSync.call(fs, fdArg, buf, off, len, pos);
+      return origReadSync(fdArg, buf, off, len, pos);
     }) as typeof fs.readSync;
     try {
       const bmRes = loadNtfsBitmapsOnly(
@@ -2234,7 +2253,7 @@ test('third-audit regressions: lost partitions IPC + sparse probe + early EOF + 
         err.code = 'EIO';
         throw err;
       }
-      return origRead2.call(fs, fdArg, buf, off, len, pos);
+      return origRead2(fdArg, buf, off, len, pos);
     }) as typeof fs.readSync;
     try {
       const detailed = readDiskBytesDetailedFromFdSync(fdSrc, 0, srcBuf.length, 512);
@@ -2306,26 +2325,26 @@ test('third-audit regressions: lost partitions IPC + sparse probe + early EOF + 
     assert.throws(
       () =>
         writeMbrPartitionTable(mbrImg, [
-          { id: '1', index: 1, name: 'p1', typeHex: '0x07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 2, endLba: 5, sectors: 4, startOffset: 1024, sizeBytes: 2048 },
-          { id: '2', index: 2, name: 'p2', typeHex: '0x07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 6, endLba: 9, sectors: 4, startOffset: 3072, sizeBytes: 2048 },
-          { id: '3', index: 3, name: 'p3', typeHex: '0x07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 10, endLba: 13, sectors: 4, startOffset: 5120, sizeBytes: 2048 },
-          { id: '4', index: 4, name: 'p4', typeHex: '0x07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 14, endLba: 17, sectors: 4, startOffset: 7168, sizeBytes: 2048 },
-          { id: '5', index: 5, name: 'p5', typeHex: '0x07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 18, endLba: 21, sectors: 4, startOffset: 9216, sizeBytes: 2048 },
+          { id: '1', order: 1, name: 'p1', typeCode: '07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 2, endLba: 5, sectors: 4, startOffset: 1024, sizeBytes: 2048, selectedForRestore: true },
+          { id: '2', order: 2, name: 'p2', typeCode: '07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 6, endLba: 9, sectors: 4, startOffset: 3072, sizeBytes: 2048, selectedForRestore: true },
+          { id: '3', order: 3, name: 'p3', typeCode: '07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 10, endLba: 13, sectors: 4, startOffset: 5120, sizeBytes: 2048, selectedForRestore: true },
+          { id: '4', order: 4, name: 'p4', typeCode: '07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 14, endLba: 17, sectors: 4, startOffset: 7168, sizeBytes: 2048, selectedForRestore: true },
+          { id: '5', order: 5, name: 'p5', typeCode: '07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 18, endLba: 21, sectors: 4, startOffset: 9216, sizeBytes: 2048, selectedForRestore: true },
         ]),
       /at most 4/i,
     );
     assert.throws(
       () =>
         writeMbrPartitionTable(mbrImg, [
-          { id: '1', index: 1, name: 'p1', typeHex: '0x07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 10, endLba: 25, sectors: 16, startOffset: 5120, sizeBytes: 8192 },
-          { id: '2', index: 2, name: 'p2', typeHex: '0x07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 20, endLba: 35, sectors: 16, startOffset: 10240, sizeBytes: 8192 },
+          { id: '1', order: 1, name: 'p1', typeCode: '07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 10, endLba: 25, sectors: 16, startOffset: 5120, sizeBytes: 8192, selectedForRestore: true },
+          { id: '2', order: 2, name: 'p2', typeCode: '07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 20, endLba: 35, sectors: 16, startOffset: 10240, sizeBytes: 8192, selectedForRestore: true },
         ]),
       /overlap/i,
     );
     assert.throws(
       () =>
         writeMbrPartitionTable(mbrImg, [
-          { id: '1', index: 1, name: 'p1', typeHex: '0x07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 50, endLba: 89, sectors: 40, startOffset: 25600, sizeBytes: 20480 },
+          { id: '1', order: 1, name: 'p1', typeCode: '07', typeName: 'NTFS', bootable: false, status: 'Primary', startLba: 50, endLba: 89, sectors: 40, startOffset: 25600, sizeBytes: 20480, selectedForRestore: true },
         ]),
       /exceeds/i,
     );
@@ -2881,8 +2900,10 @@ test('audit regression fixes #1-#4: intact MP4 preservation, lost-partition warn
       {
         id: 'intact-mp4',
         filename: 'clean_clip.mp4',
+        recupDir: 'recup_dir.1',
+        formatId: 'mp4',
         extension: 'mp4',
-        family: 'Video',
+        family: 'Videos',
         mimeType: 'video/mp4',
         description: 'MP4 Video',
         offset: 512,
@@ -4061,7 +4082,14 @@ test('Audit regression: FAT32 non-ASCII OEM chars, nested outer ZIP validation, 
   const outerZip = makeMiniZip('nested.zip', innerZip);
   const padBuf = new Uint8Array(outerZip.length + 1024);
   padBuf.set(outerZip, 0);
-  const carvedZips = carveDiskBuffer(padBuf, { startByte: 0, endByte: padBuf.length, blockSize: 512 });
+  const carvedZips = carveDiskBuffer(padBuf, {
+    startByte: 0,
+    endByte: padBuf.length,
+    blockSize: 512,
+    paranoid: true,
+    keepCorrupted: true,
+    enabledFormats: new Set(FILE_FORMATS.filter((f) => f.enableByDefault).map((f) => f.id)),
+  });
   const outerCarve = carvedZips.find((c) => c.offset === 0 && c.extension === 'zip');
   assert.ok(outerCarve && outerCarve.size === outerZip.length, `Expected outer ZIP size ${outerZip.length}, got ${outerCarve?.size}`);
 
@@ -4138,7 +4166,8 @@ test('Audit regression: previewCache enforces 128 MiB cap, coalesces concurrent 
   const order: string[] = [];
 
   const mockBridge = {
-    readDiskBytes: async (devicePath: string, _off: number, maxBytes: number) => {
+    readDiskBytes: async (devicePath: string, offset = 0, maxBytes = 0) => {
+      void offset;
       calls++;
       active++;
       if (active > maxActive) maxActive = active;
@@ -4191,7 +4220,8 @@ test('full audit batch-2 regressions: previewCache escalation & compressionUnit 
   clearPreviewCache(4096);
   const startOrder: string[] = [];
   const slowBridge = {
-    readDiskBytes: async (devicePath: string, _off: number, maxBytes: number) => {
+    readDiskBytes: async (devicePath: string, offset = 0, maxBytes = 0) => {
+      void offset;
       startOrder.push(devicePath);
       await new Promise((r) => setTimeout(r, 20));
       return new Uint8Array(maxBytes).fill(devicePath.charCodeAt(0));
@@ -4325,6 +4355,9 @@ test('full audit batch-2 regressions: previewCache escalation & compressionUnit 
       startByte: 0,
       endByte: truncCleanPng.length,
       blockSize: 512,
+      paranoid: true,
+      keepCorrupted: true,
+      enabledFormats: new Set(FILE_FORMATS.filter((f) => f.enableByDefault).map((f) => f.id)),
     });
     const tsTruncHit = tsTruncCarve.find((c) => c.extension === 'png');
     assert.ok(tsTruncHit && tsTruncHit.status === 'OK_TRUNCATED' && tsTruncHit.size === truncCleanPng.length);
@@ -4867,6 +4900,580 @@ test('Windows live export & repair regressions: raw-device EISDIR on fstatSync a
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Audit #1 & #20: drive-root trailing-backslash handling, source-path overlap guard, and post-rewrite path check', async () => {
+  const cjsReq = createRequire(import.meta.url);
+  const {
+    withTrailingSep,
+    checkSameSourcePaths,
+    collidesWithSourcePath,
+    recoverFilesImpl,
+  } = cjsReq('../electron/main.cjs');
+
+  assert.equal(withTrailingSep('E:\\', '\\'), 'E:\\');
+  assert.equal(withTrailingSep('E:\\Recovered', '\\'), 'E:\\Recovered\\');
+  assert.equal(withTrailingSep('/', '/'), '/');
+  assert.equal(withTrailingSep('/mnt/recovery', '/'), '/mnt/recovery/');
+
+  const driveRootCollision = await checkSameSourcePaths({
+    targetPath: 'E:\\Recovered\\out.jpg',
+    sourcePaths: ['E:\\'],
+    platform: 'win32',
+    resolveWmiFn: async () => null,
+  });
+  assert.equal(driveRootCollision.blocked, true);
+
+  const distinctFolder = await checkSameSourcePaths({
+    targetPath: 'E:\\Recovered\\out.jpg',
+    sourcePaths: ['E:\\SourceFolder'],
+    platform: 'win32',
+    resolveWmiFn: async () => null,
+  });
+  assert.equal(distinctFolder.blocked, false);
+
+  assert.equal(collidesWithSourcePath('C:\\work\\IMG_001.jpg', 'C:\\work\\img_001.jpg', 'win32'), true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-root-export-'));
+  try {
+    const srcDisk = path.join(tmpDir, 'source.img');
+    const payload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const diskBuf = Buffer.alloc(4096);
+    payload.copy(diskBuf, 0);
+    fs.writeFileSync(srcDisk, diskBuf);
+
+    const targetWithTrailingSep = tmpDir + path.sep;
+    const res = await recoverFilesImpl({
+      targetRoot: targetWithTrailingSep,
+      items: [
+        {
+          filename: 'recovered.bin',
+          folder: 'Pictures',
+          sourceKind: 'native-device',
+          devicePath: srcDisk,
+          offset: 0,
+          size: payload.length,
+          extension: 'png',
+          repairIfTruncated: false,
+        },
+      ],
+    });
+    assert.equal(res.savedCount, 1);
+    assert.equal(res.failures.length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Audit #2 & #22: FFmpeg input path validation and -protocol_whitelist hardening', () => {
+  const cjsReq = createRequire(import.meta.url);
+  const {
+    validateLocalMediaFilePath,
+    buildFfmpegInputArgs,
+  } = cjsReq('../electron/enginesHelper.cjs');
+
+  assert.equal(validateLocalMediaFilePath('http://evil.example/video.mp4'), null);
+  assert.equal(validateLocalMediaFilePath('concat:a.mp4|b.mp4'), null);
+  assert.equal(validateLocalMediaFilePath('-malicious.mp4'), null);
+  assert.deepEqual(buildFfmpegInputArgs({ isBuffer: true }), ['-protocol_whitelist', 'pipe', '-i', 'pipe:0']);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-ffpath-'));
+  try {
+    const vidPath = path.join(tmpDir, 'clip.mp4');
+    fs.writeFileSync(vidPath, Buffer.from([0, 0, 0, 16]));
+    const validated = validateLocalMediaFilePath(vidPath);
+    assert.ok(validated && fs.existsSync(validated));
+    const args = buildFfmpegInputArgs({ filePath: validated });
+    assert.ok(args);
+    assert.equal(args[0], '-protocol_whitelist');
+    assert.equal(args[1], 'file,pipe');
+    assert.equal(args[2], '-i');
+    assert.equal(args[3], validated);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Audit #3 & #11: NTFS LZNT1 failure refuses raw compressed stream and clamps huge compression units', async () => {
+  const cjsReq = createRequire(import.meta.url);
+  const { recoverFilesImpl } = cjsReq('../electron/main.cjs');
+  const { readOrDecompressNtfsCompressedRunsSync } = cjsReq('../electron/ntfsLznt1Cjs.cjs');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-lznt-fail-'));
+  try {
+    const diskPath = path.join(tmpDir, 'ntfs_corrupt_lznt.img');
+    const diskBuf = Buffer.alloc(32768, 0xff);
+    fs.writeFileSync(diskPath, diskBuf);
+
+    const outDir = path.join(tmpDir, 'out');
+    fs.mkdirSync(outDir);
+
+    const fd = fs.openSync(diskPath, 'r');
+    try {
+      const clampedRes = readOrDecompressNtfsCompressedRunsSync({
+        fd,
+        runs: [{ lcn: 0, clusterCount: 2 }, { lcn: -1, clusterCount: 14 }],
+        volStart: 0,
+        clusterBytes: 4096,
+        compressionUnitClusters: 1_000_000_000,
+        fileSize: 4096,
+      });
+      assert.equal(clampedRes.ok, false);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const res = await recoverFilesImpl({
+      targetRoot: outDir,
+      items: [
+        {
+          filename: 'compressed.txt',
+          folder: 'Documents',
+          sourceKind: 'native-runs',
+          devicePath: diskPath,
+          offset: 0,
+          size: 4096,
+          volStart: 0,
+          clusterBytes: 4096,
+          compressionUnitClusters: 16,
+          ntfsCompressed: true,
+          compressedRuns: [{ lcn: 0, clusterCount: 2 }, { lcn: -1, clusterCount: 14 }],
+          runs: [{ offset: 0, length: 8192 }],
+          extension: 'txt',
+          repairIfTruncated: false,
+        },
+      ],
+    });
+    assert.equal(res.savedCount, 0);
+    assert.equal(res.failures.length, 1);
+    assert.match(res.failures[0].reason, /LZNT1/i);
+    assert.equal(fs.existsSync(path.join(outDir, 'Documents', 'compressed.txt')), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Audit #4: async sector-by-sector retry zero-fills EIO bad sector and counts badSectors', async () => {
+  const cjsReq = createRequire(import.meta.url);
+  const { readDiskBytesDetailedFromFhAsync } = cjsReq('../electron/main.cjs');
+
+  const backing = Buffer.alloc(2048);
+  backing.fill(0x41, 0, 512);
+  backing.fill(0x42, 512, 1024);
+  backing.fill(0x43, 1024, 2048);
+
+  const mockFh = {
+    async read(target: Buffer, offset: number, length: number, position: number) {
+      if (position < 1024 && position + length > 512 && length > 512) {
+        const err = Object.assign(new Error('Input/output error'), { code: 'EIO' });
+        throw err;
+      }
+      if (position === 512 && length === 512) {
+        const err = Object.assign(new Error('Input/output error'), { code: 'EIO' });
+        throw err;
+      }
+      const n = Math.min(length, Math.max(0, backing.length - position));
+      backing.copy(target, offset, position, position + n);
+      return { bytesRead: n, buffer: target };
+    },
+  };
+
+  const res = await readDiskBytesDetailedFromFhAsync(mockFh, 0, 2048, 512);
+  assert.equal(res.badSectors, 1);
+  assert.equal(res.badBytes, 512);
+  assert.equal(res.buffer.length, 2048);
+  assert.equal(res.buffer[0], 0x41);
+  assert.equal(res.buffer[512], 0x00);
+  assert.equal(res.buffer[1023], 0x00);
+  assert.equal(res.buffer[1024], 0x43);
+});
+
+test('Audit #5, #6 & #16: >16 TiB cluster bitmap math, FAT32 hiCluster mask + reallocated chain, 48-bit MFT & runlist limit', () => {
+  const cjsReq = createRequire(import.meta.url);
+  const { checkOffsetAllocation } = cjsReq('../electron/scannerWorker.cjs');
+
+  const clusterBytes = 4096;
+  const giantLcn = 0x1_0000_0005;
+  const tinyBitmap = Buffer.alloc(64, 0);
+  tinyBitmap[0] = 1 << 5;
+  const giantBmList = [
+    {
+      volStart: 0,
+      volEnd: giantLcn * clusterBytes + clusterBytes,
+      clusterBytes,
+      bitmap: tinyBitmap,
+    },
+  ];
+  assert.equal(checkOffsetAllocation(giantLcn * clusterBytes, true, giantBmList).allocated, false);
+  assert.equal(checkOffsetAllocation(5 * clusterBytes, true, giantBmList).allocated, true);
+
+  const secSize = 512;
+  const fatStartSec = 32;
+  const secPerFat = 8;
+  const dataStartSec = fatStartSec + 2 * secPerFat;
+  const secPerClus = 2;
+  const fatImg = Buffer.alloc((dataStartSec + 16) * secSize, 0);
+  fatImg.writeUInt16LE(secSize, 11);
+  fatImg[13] = secPerClus;
+  fatImg.writeUInt16LE(fatStartSec, 14);
+  fatImg[16] = 2;
+  fatImg.writeUInt32LE(secPerFat, 36);
+  fatImg.writeUInt32LE(2, 44);
+  fatImg.write('FAT32   ', 82, 'ascii');
+  fatImg[510] = 0x55;
+  fatImg[511] = 0xaa;
+
+  const fatOffset = fatStartSec * secSize;
+  fatImg.writeUInt32LE(0x0fffffff, fatOffset + 2 * 4);
+  fatImg.writeUInt32LE(0x00000000, fatOffset + 3 * 4);
+  fatImg.writeUInt32LE(0x0fffffff, fatOffset + 4 * 4);
+
+  const c4Off = (dataStartSec + (4 - 2) * secPerClus) * secSize;
+  fatImg.write('FOREIGN_LIVE_FILE_DATA', c4Off, 'ascii');
+  const c3Off = (dataStartSec + (3 - 2) * secPerClus) * secSize;
+  fatImg.write('UNALLOC_DELETED_BYTES!', c3Off, 'ascii');
+
+  const rootOff = dataStartSec * secSize;
+  fatImg.write('\xe5ASKED  TXT', rootOff, 'ascii');
+  fatImg.writeUInt16LE(0x8000, rootOff + 20);
+  fatImg.writeUInt16LE(3, rootOff + 26);
+  fatImg.writeUInt32LE(22, rootOff + 28);
+
+  const e2 = rootOff + 32;
+  fatImg.write('\xe5EAKED  TXT', e2, 'ascii');
+  fatImg.writeUInt16LE(0x0000, e2 + 20);
+  fatImg.writeUInt16LE(4, e2 + 26);
+  fatImg.writeUInt32LE(22, e2 + 28);
+
+  const fatSectors = Math.floor(fatImg.length / secSize);
+  const partList = [
+    {
+      id: 'p0',
+      order: 1,
+      name: 'FAT32_TEST',
+      bootable: false,
+      typeCode: '0c',
+      typeName: 'FAT32 LBA',
+      startLba: 0,
+      endLba: fatSectors - 1,
+      sectors: fatSectors,
+      startOffset: 0,
+      sizeBytes: fatImg.length,
+      status: 'Primary' as const,
+      selectedForRestore: true,
+      detectedFs: {
+        filesystem: 'FAT32',
+        label: 'FAT32_TEST',
+        oemOrVersion: 'MSWIN4.1',
+        bytesPerSector: secSize,
+        sectorsPerCluster: secPerClus,
+        totalSectors: fatSectors,
+        details: 'FAT32 Test',
+      },
+    },
+  ];
+  const fatRes = scanFatAndExfatDeletedInBuffer(new Uint8Array(fatImg), partList, {
+    includeExisting: false,
+  });
+  const maskedEntry = fatRes.find((x) => x.filename.startsWith('_ASKED'));
+  const reallocatedEntry = fatRes.find((x) => x.filename.startsWith('_EAKED'));
+  assert.ok(maskedEntry, 'Expected masked hiCluster=0x8000 FAT32 entry to recover positive cluster 3');
+  assert.equal(maskedEntry.extents[0]?.offset, c3Off);
+  assert.ok(reallocatedEntry, 'Expected reallocated deleted entry to be listed as overwritten');
+  assert.equal(reallocatedEntry.overwritten, true);
+  assert.equal(reallocatedEntry.extents.length, 0);
+  assert.equal(reallocatedEntry.reconstructedBytes.length, 0);
+
+  const chunks: number[] = [];
+  for (let i = 0; i < 2050; i++) {
+    chunks.push(0x11, 0x01, i === 0 ? 0x10 : 0x02);
+  }
+  chunks.push(0x00);
+  const runlistBytes = new Uint8Array(chunks);
+  const runlistRes = decodeNtfsRunlist(runlistBytes, 0, runlistBytes.length, 0, 10000);
+  assert.equal(runlistRes.length, 2048);
+  assert.equal(runlistRes.truncated, true);
+});
+
+test('Audit #7, #8, #10 & #11: session JSON schema validation, IPC auth, TAR negative size loop guard, sanitizeWinFilename & PDF/MP4 OOM guards', () => {
+  const cjsReq = createRequire(import.meta.url);
+  const { measureTarFromFd } = cjsReq('../electron/scannerWorker.cjs');
+  const {
+    sanitizeWinFilename,
+    registerAuthorizedIpcPath,
+    clearAuthorizedIpcPaths,
+    isAuthorizedIpcSourcePath,
+  } = cjsReq('../electron/main.cjs');
+
+  assert.equal(parseValidatedScanSessionJson('{').ok, false);
+  assert.equal(parseValidatedScanSessionJson('{"version":2,"items":[]}').ok, false);
+  assert.equal(
+    parseValidatedScanSessionJson(
+      JSON.stringify({
+        version: 1,
+        savedAt: '2026-01-01T00:00:00Z',
+        diskName: 'disk.img',
+        diskSizeBytes: 512,
+        items: [
+          {
+            id: '1',
+            filename: 'a.jpg',
+            extension: 'jpg',
+            family: 'Pictures',
+            mimeType: 'image/jpeg',
+            size: 100,
+            calculatedSize: 100,
+            status: 'OK',
+            sourceKind: 'carved',
+            partitionId: 'p0',
+            partitionName: 'NTFS',
+            offset: -5,
+            sector: 0,
+            matchedOffset: 0,
+            matchedLength: 4,
+            metadata: {},
+            description: 'JPEG',
+            recoveryChance: 90,
+            recoveryTier: 'high',
+            recoveryReason: 'OK',
+          },
+        ],
+      }),
+    ).ok,
+    false,
+  );
+  assert.equal(
+    parseValidatedScanSessionJson(
+      '{"version":1,"savedAt":"2026-01-01","diskName":"d","diskSizeBytes":512,"__proto__":{"polluted":true},"items":[]}',
+    ).ok,
+    false,
+  );
+  const validSession = parseValidatedScanSessionJson(
+    JSON.stringify({
+      version: 1,
+      savedAt: '2026-01-01T00:00:00Z',
+      diskName: 'disk.img',
+      diskSizeBytes: 512,
+      items: [
+        {
+          id: '1',
+          filename: 'photo.jpg',
+          extension: 'jpg',
+          family: 'Pictures',
+          mimeType: 'image/jpeg',
+          size: 4,
+          calculatedSize: 4,
+          status: 'OK',
+          sourceKind: 'carved',
+          partitionId: 'p0',
+          partitionName: 'NTFS',
+          offset: 0,
+          sector: 0,
+          matchedOffset: 0,
+          matchedLength: 2,
+          metadata: {},
+          description: 'JPEG',
+          recoveryChance: 95,
+          recoveryTier: 'high',
+          recoveryReason: 'Intact',
+          headerSampleHex: 'ffd8ffe0',
+        },
+      ],
+    }),
+  );
+  assert.equal(validSession.ok, true);
+
+  clearAuthorizedIpcPaths();
+  assert.equal(isAuthorizedIpcSourcePath('C:\\Windows\\System32\\config\\SAM', { platform: 'win32' }), false);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-tar-auth-'));
+  try {
+    const authFile = path.join(tmpDir, 'picked.img');
+    const otherFile = path.join(tmpDir, 'secret.bin');
+    fs.writeFileSync(authFile, Buffer.alloc(64));
+    fs.writeFileSync(otherFile, Buffer.alloc(64));
+    registerAuthorizedIpcPath(authFile, 'file');
+    assert.equal(isAuthorizedIpcSourcePath(authFile), true);
+    assert.equal(isAuthorizedIpcSourcePath(otherFile), false);
+
+    const badTar = Buffer.alloc(1024, 0);
+    badTar.write('badfile.txt', 0, 'ascii');
+    badTar.write('-0000001000\0', 124, 'ascii');
+    badTar.write('0', 156, 'ascii');
+    badTar.write('ustar\0', 257, 'ascii');
+    const tarPath = path.join(tmpDir, 'bad.tar');
+    fs.writeFileSync(tarPath, badTar);
+    const fd = fs.openSync(tarPath, 'r');
+    try {
+      assert.equal(measureTarFromFd(fd, 0, badTar.length), null);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } finally {
+    clearAuthorizedIpcPaths();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const conRes = sanitizeWinFilename('CON .txt');
+  assert.ok(conRes.startsWith('_'), `Expected reserved stem prefix for "${conRes}"`);
+  assert.ok(conRes.endsWith('.txt'));
+
+  const longName = `${'a'.repeat(250)}.mp4`;
+  const longRes = sanitizeWinFilename(longName);
+  assert.ok(longRes.length <= 245);
+  assert.ok(longRes.endsWith('.mp4'));
+
+  const pdfWithHugeObj = Buffer.from(
+    '%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n4999999 0 obj\n<< >>\nendobj\n',
+    'latin1',
+  );
+  const pdfRep = repairNonMediaBuffer('pdf', new Uint8Array(pdfWithHugeObj));
+  assert.ok(pdfRep, 'Expected PDF repair to succeed with sparse xref subsections');
+  const pdfStr = Buffer.from(pdfRep.data).toString('latin1');
+  assert.ok(pdfStr.includes('4999999 1'), 'Expected sparse xref subsection header');
+  assert.ok(pdfRep.data.length < 4096, 'Sparse xref output must remain compact');
+});
+
+test('Audit #13, #14, #15 & #17: 96kHz/v1 MP4, JPEG 0xFF 0xFF 0xD9 & strict SOI guard, 64-bit PSB, GPT <92 & MBR 0x00, async stitched batch', async () => {
+  const ftyp = new Uint8Array([
+    0x00, 0x00, 0x00, 0x10, 0x66, 0x74, 0x79, 0x70,
+    0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
+  ]);
+  // 1. 96kHz mp4a sampleRate clamping + v1 64-bit duration track box
+  const mp4a96k = buildDefaultMp4aBox(96000, 2);
+  const mp4aSrOffset = Buffer.from(mp4a96k).indexOf('mp4a') + 28; // boxHdr(8) + mp4aHdr offset 24
+  assert.equal(new DataView(mp4a96k.buffer, mp4a96k.byteOffset, mp4a96k.byteLength).getUint32(mp4aSrOffset, false) >>> 16, 0xffff);
+
+  const trakV1 = buildTrackBox({
+    trackId: 1,
+    handlerType: 'vide',
+    handlerName: 'VideoHandler',
+    timescale: 1_000_000_000,
+    sampleDelta: 5_000_000_000,
+    samples: [{ offset: 0, size: 128, isKey: true }],
+    mdatDataBaseOffset: 24,
+    width: 1280,
+    height: 720,
+    stsdEntry: mp4a96k,
+  });
+  const trakStr = Buffer.from(trakV1);
+  const tkhdPos = trakStr.indexOf('tkhd');
+  assert.ok(tkhdPos >= 4);
+  assert.equal(trakV1[tkhdPos + 4], 1, 'Expected tkhd v1 when duration > 0xffffffff');
+  const mdhdPos = trakStr.indexOf('mdhd');
+  assert.ok(mdhdPos >= 4);
+  assert.equal(trakV1[mdhdPos + 4], 1, 'Expected mdhd v1 when duration > 0xffffffff');
+
+  // 2. JPEG 0xFF 0xFF 0xD9 EOI detection and no blind 0xFFD9 append on non-JPEG bytes
+  const jpgFillEoi = new Uint8Array([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00,
+    0xff, 0xda, 0x00, 0x04, 0x00, 0x00,
+    0x11, 0xff, 0xff, 0xd9, 0xaa, 0xbb,
+  ]);
+  const repFill = repairJpegBuffer(jpgFillEoi);
+  assert.equal(repFill.repaired, true);
+  assert.equal(repFill.data[repFill.data.length - 2], 0xff);
+  assert.equal(repFill.data[repFill.data.length - 1], 0xd9);
+  assert.equal(repFill.data.length, jpgFillEoi.length - 2);
+
+  const randomGarbage = new Uint8Array([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
+  assert.equal(repairJpegBuffer(randomGarbage).repaired, false);
+
+  // 3. PSB 64-bit layer length preserves high bits when Section 3 has non-zero high 32 bits
+  const psb = new Uint8Array(64);
+  psb.set([0x38, 0x42, 0x50, 0x53, 0x00, 0x02], 0);
+  const psbDv = new DataView(psb.buffer);
+  psbDv.setUint32(26, 0, false);
+  psbDv.setUint32(30, 0, false);
+  psbDv.setUint32(34, 0x00000001, false);
+  psbDv.setUint32(38, 0x00000000, false);
+  const psbRep = repairNonMediaBuffer('psd', psb);
+  assert.ok(psbRep);
+  const repPsbDv = new DataView(psbRep.data.buffer, psbRep.data.byteOffset, psbRep.data.byteLength);
+  assert.equal(repPsbDv.getUint32(34, false), 0);
+  assert.equal(repPsbDv.getUint32(38, false), psbRep.data.length - 42);
+
+  // 4. GPT headerSize < 92 rejected; MBR typeCode '00' stays 0x00
+  const gptDisk = new Uint8Array(64 * 512);
+  gptDisk[510] = 0x55;
+  gptDisk[511] = 0xaa;
+  gptDisk[446 + 4] = 0xee;
+  gptDisk[512] = 0x45;
+  gptDisk[513] = 0x46;
+  gptDisk[514] = 0x49;
+  gptDisk[515] = 0x20;
+  gptDisk[516] = 0x50;
+  gptDisk[517] = 0x41;
+  gptDisk[518] = 0x52;
+  gptDisk[519] = 0x54;
+  new DataView(gptDisk.buffer).setUint32(512 + 12, 8, true);
+  const gptAnalysis = analyzeDiskImage('badgpt.img', gptDisk);
+  assert.notEqual(gptAnalysis.arch, 'EFI GPT');
+
+  const mbrOut = writeMbrPartitionTable(new Uint8Array(1024), [
+    {
+      id: 'mbr-0',
+      order: 0,
+      name: 'Empty Slot',
+      bootable: false,
+      typeCode: '00',
+      typeName: 'Empty',
+      startLba: 1,
+      endLba: 1,
+      sectors: 1,
+      startOffset: 512,
+      sizeBytes: 512,
+      status: 'Primary',
+      selectedForRestore: true,
+    },
+  ]);
+  assert.equal(mbrOut[446 + 4], 0x00);
+
+  // 5. carveDiskBufferAsync pushes -stitched candidate through onBatch
+  const stitchedBatchIds: string[] = [];
+  const diskWithSplitMp4 = new Uint8Array(128 * 1024);
+  const frag1Off = 4096;
+  const interleavedJpgOff = 32768;
+  const frag2Off = 65536;
+  diskWithSplitMp4.set(ftyp, frag1Off);
+  const mdat1 = new DataView(diskWithSplitMp4.buffer, frag1Off + 16, 8);
+  mdat1.setUint32(0, 65536, false);
+  diskWithSplitMp4.set([0x6d, 0x64, 0x61, 0x74], frag1Off + 20);
+  // Put valid Annex-B H.264 IDR/slice payloads in frag1 so it is a recognizable video stream before the JPEG gap
+  diskWithSplitMp4.set([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22, 0x11], frag1Off + 24);
+  diskWithSplitMp4.set([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46], interleavedJpgOff);
+  diskWithSplitMp4.set([0xff, 0xd9], interleavedJpgOff + 510);
+  // Fragment 2 starts with Annex-B H.264 continuation NALs (score >= 6) followed by valid moov box
+  diskWithSplitMp4.set([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22, 0x11], frag2Off);
+  const moovOff = frag2Off + 32;
+  const moovSize = 32;
+  new DataView(diskWithSplitMp4.buffer, moovOff, 8).setUint32(0, moovSize, false);
+  diskWithSplitMp4.set([0x6d, 0x6f, 0x6f, 0x76], moovOff + 4);
+  new DataView(diskWithSplitMp4.buffer, moovOff + 8, 8).setUint32(0, 24, false);
+  diskWithSplitMp4.set([0x6d, 0x76, 0x68, 0x64], moovOff + 12);
+
+  await carveDiskBufferAsync(
+    diskWithSplitMp4,
+    {
+      startByte: 0,
+      endByte: diskWithSplitMp4.length,
+      blockSize: 512,
+      paranoid: true,
+      keepCorrupted: true,
+      enabledFormats: new Set(FILE_FORMATS.filter((f) => f.enableByDefault).map((f) => f.id)),
+    },
+    () => {},
+    {
+      isCancelled: () => false,
+      isPaused: () => false,
+      onBatch: (batch) => {
+        for (const f of batch) stitchedBatchIds.push(f.id);
+      },
+    },
+  );
+  assert.ok(
+    stitchedBatchIds.some((id) => id.endsWith('-stitched')),
+    'carveDiskBufferAsync must emit newly stitched candidates via onBatch',
+  );
 });
 
 

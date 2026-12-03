@@ -99,6 +99,7 @@ import { RecoveryModal } from './components/RecoveryModal';
 import { DriveHubModal } from './components/DriveHubModal';
 import { LostPartitionsModal } from './components/LostPartitionsModal';
 import { HomeView } from './components/HomeView';
+import { parseValidatedScanSessionJson } from './engine/sessionValidation';
 
 interface ScanProgressState {
   currentSector: number;
@@ -195,6 +196,7 @@ const FileThumbnail: React.FC<ThumbnailProps> = ({ item, size = 'sm' }) => {
     ) {
       return;
     }
+    let active = true;
     const ref = item.sourceRef;
     const query = {
       devicePath: ref.devicePath!,
@@ -214,10 +216,13 @@ const FileThumbnail: React.FC<ThumbnailProps> = ({ item, size = 'sm' }) => {
     };
     const cached = peekPreviewCache(query);
     if (cached && cached.byteLength > item.data.byteLength) {
-      queueMicrotask(() => setHydratedThumb({ id: item.id, bytes: cached }));
-      return;
+      queueMicrotask(() => {
+        if (active) setHydratedThumb({ id: item.id, bytes: cached });
+      });
+      return () => {
+        active = false;
+      };
     }
-    let active = true;
     fetchPreviewBytes({ priority: 'thumbnail', ...query }, desktop)
       .then((bytes) => {
         if (active && bytes.byteLength > item.data.byteLength) {
@@ -434,6 +439,8 @@ export const App: React.FC = () => {
   const [restoredMbrLbas, setRestoredMbrLbas] = useState<Set<number>>(() => new Set());
   const [sessionReadOnly, setSessionReadOnly] = useState<boolean>(false);
   const isPausedRef = useRef<boolean>(false);
+  const memoryScanCancelledRef = useRef<boolean>(false);
+  const nativeScanRequestSeqRef = useRef<number>(0);
   const activeNativeScanIdRef = useRef<string | null>(null);
   const activeLocationScanIdRef = useRef<string | null>(null);
   const nativeDriveTargetRef = useRef<{
@@ -644,7 +651,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (useNativeScan || diskBytes.length === 0) return;
     let cancelled = false;
+    memoryScanCancelledRef.current = false;
     isPausedRef.current = false;
+    const isAborted = () => cancelled || memoryScanCancelledRef.current;
 
     const scopedPartition = scanPartitionScope
       ? scanAnalysis.partitions.find((p) => p.id === scanPartitionScope)
@@ -723,11 +732,13 @@ export const App: React.FC = () => {
         const isResident = m.residentData !== null;
         const status: ExplorerFileItem['status'] = m.overwritten
           ? 'HEADER_ONLY'
-          : isResident || m.reconstructedBytes.length >= m.fileSize
-            ? 'OK'
-            : m.reconstructedBytes.length > 0
-              ? 'OK_TRUNCATED'
-              : 'HEADER_ONLY';
+          : m.runlistTruncated
+            ? 'OK_TRUNCATED'
+            : isResident || m.reconstructedBytes.length >= m.fileSize
+              ? 'OK'
+              : m.reconstructedBytes.length > 0
+                ? 'OK_TRUNCATED'
+                : 'HEADER_ONLY';
         const assessment = computeRecoveryLikelihood({
           status,
           size: m.fileSize,
@@ -747,6 +758,7 @@ export const App: React.FC = () => {
             ? ` · ${m.overwrittenClusters}/${m.totalClusters} clusters overwritten`
             : ' · $Bitmap verified intact'
           : '';
+        const runlistNote = m.runlistTruncated ? ' · Runlist truncated (>2048 extents)' : '';
         return {
           id: `mft-${m.mftOffset}-${m.recordNumber}`,
           filename: m.filename,
@@ -770,7 +782,7 @@ export const App: React.FC = () => {
             ...(res?.metadata ?? {}),
             details: isResident
               ? `NTFS MFT Record #${m.recordNumber} (Resident Data)`
-              : `NTFS MFT Record #${m.recordNumber} (${m.extents.length} extent${m.extents.length === 1 ? '' : 's'}${bitmapNote})`,
+              : `NTFS MFT Record #${m.recordNumber} (${m.extents.length} extent${m.extents.length === 1 ? '' : 's'}${bitmapNote}${runlistNote})`,
           },
           description,
           data: m.reconstructedBytes,
@@ -785,7 +797,9 @@ export const App: React.FC = () => {
           ntfsEncrypted: m.ntfsEncrypted,
           recoveryChance: assessment.chance,
           recoveryTier: assessment.tier,
-          recoveryReason: assessment.reason,
+          recoveryReason: m.runlistTruncated
+            ? `${assessment.reason} (MFT runlist truncated at extent limit)`
+            : assessment.reason,
           contentFingerprint: computeContentFingerprint(m.fileSize, m.reconstructedBytes),
         };
       });
@@ -861,7 +875,13 @@ export const App: React.FC = () => {
       });
 
       const stage1Items = [...mftMapped, ...fatExfatMapped];
-      if (cancelled) return;
+      if (isAborted()) {
+        if (!cancelled && memoryScanCancelledRef.current) {
+          setIsScanning(false);
+          setIsPaused(false);
+        }
+        return;
+      }
 
       setCarvedItems(stage1Items);
       setFocusedFileId((cur) =>
@@ -904,7 +924,7 @@ export const App: React.FC = () => {
           enabledFormats,
         },
         (prog) => {
-          if (cancelled) return;
+          if (isAborted()) return;
           setScanProgress({
             currentSector: prog.currentSector,
             totalSectors: prog.totalSectors,
@@ -915,10 +935,10 @@ export const App: React.FC = () => {
           });
         },
         {
-          isCancelled: () => cancelled,
+          isCancelled: () => isAborted(),
           isPaused: () => isPausedRef.current,
           onBatch: (batch) => {
-            if (cancelled) return;
+            if (isAborted()) return;
             const freshMapped = batch
               .filter((b) => !stage1Offsets.has(b.offset))
               .map(mapCarved);
@@ -933,7 +953,13 @@ export const App: React.FC = () => {
         },
       );
 
-      if (cancelled) return;
+      if (isAborted()) {
+        if (!cancelled && memoryScanCancelledRef.current) {
+          setIsScanning(false);
+          setIsPaused(false);
+        }
+        return;
+      }
 
       const mapped = results.filter((b) => !stage1Offsets.has(b.offset)).map(mapCarved);
       const combined = [...stage1Items, ...mapped];
@@ -1066,6 +1092,8 @@ export const App: React.FC = () => {
   ) => {
     if (bytes.length === 0) return;
     clearPreviewCache();
+    nativeScanRequestSeqRef.current += 1;
+    memoryScanCancelledRef.current = false;
     if (activeNativeScanIdRef.current) {
       const staleId = activeNativeScanIdRef.current;
       activeNativeScanIdRef.current = null;
@@ -1305,11 +1333,13 @@ export const App: React.FC = () => {
   ) => {
     const bridge = getDesktopBridge();
     if (!bridge) return;
+    const requestSeq = ++nativeScanRequestSeqRef.current;
     setLoadError(null);
     setMbrActionNotice(null);
 
     if (activeNativeScanIdRef.current) {
       await bridge.cancelDriveScan(activeNativeScanIdRef.current).catch(() => {});
+      if (nativeScanRequestSeqRef.current !== requestSeq) return;
     }
 
     const effectiveMode = overrideScanMode ?? scanMode;
@@ -1321,6 +1351,7 @@ export const App: React.FC = () => {
 
     const headLimit = Math.min(totalBytes || 1024 * 1024, 1024 * 1024);
     const headBytes = await bridge.readDiskBytes(devicePath, 0, headLimit);
+    if (nativeScanRequestSeqRef.current !== requestSeq) return;
     const localAnalysis = analyzeDiskImage(label, headBytes, { lostScanMode: effectiveLostMode });
     const resolveLocalPart = (offset: number) => {
       const lba = Math.floor(offset / localAnalysis.sectorSize);
@@ -1603,8 +1634,7 @@ export const App: React.FC = () => {
     if (localCheck.partitions.some((p) => p.status === 'Deleted / Lost')) {
       setLostModalOpen(true);
     }
-    const desktopPath =
-      getDesktopBridge()?.getPathForFile?.(file) ?? (file as File & { path?: string }).path ?? null;
+    const desktopPath = getDesktopBridge()?.getPathForFile?.(file) ?? null;
     startFreshScanState(buf, null, desktopPath);
   };
 
@@ -2140,8 +2170,7 @@ export const App: React.FC = () => {
       const readCap = Math.min(file.size, 32 * 1024 * 1024);
       const buf = new Uint8Array(await file.slice(0, readCap).arrayBuffer());
       const res = identifyBuffer(buf);
-      const nativePath =
-        bridge?.getPathForFile?.(file) ?? (file as File & { path?: string }).path;
+      const nativePath = bridge?.getPathForFile?.(file);
       if (!res && bridge && nativePath) {
         unknownPaths.push(nativePath);
       }
@@ -2498,7 +2527,7 @@ export const App: React.FC = () => {
     a.href = url;
     a.download = defaultName;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleDownloadSingleFile = async (
@@ -2607,7 +2636,7 @@ export const App: React.FC = () => {
     a.href = url;
     a.download = outName;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const deferredAllItems = useDeferredValue(allItems);
@@ -2723,7 +2752,7 @@ export const App: React.FC = () => {
     a.href = url;
     a.download = defaultName;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleExportDfxml = async (allowUnverifiedDestination = false) => {
@@ -2764,7 +2793,7 @@ export const App: React.FC = () => {
     a.href = url;
     a.download = defaultName;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleExportSession = async (allowUnverifiedDestination = false) => {
@@ -2885,7 +2914,7 @@ export const App: React.FC = () => {
     a.href = url;
     a.download = defaultName;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleImportSession = async (file: File | undefined) => {
@@ -2893,11 +2922,12 @@ export const App: React.FC = () => {
     setLoadError(null);
     setMbrActionNotice(null);
     try {
-      const parsed = JSON.parse(await file.text()) as SavedScanSession;
-      if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.items)) {
-        setLoadError('Invalid scan session file format.');
+      const validated = parseValidatedScanSessionJson(await file.text());
+      if (!validated.ok) {
+        setLoadError(validated.error);
         return;
       }
+      const parsed = validated.session;
       const restored: ExplorerFileItem[] = parsed.items.map((s) => ({
         id: s.id,
         filename: s.filename,
@@ -2935,6 +2965,8 @@ export const App: React.FC = () => {
         discoveryCrc32: s.discoveryCrc32,
       }));
 
+      nativeScanRequestSeqRef.current += 1;
+      memoryScanCancelledRef.current = true;
       if (activeNativeScanIdRef.current) {
         const staleId = activeNativeScanIdRef.current;
         activeNativeScanIdRef.current = null;
@@ -4620,25 +4652,28 @@ export const App: React.FC = () => {
                     >
                       {isPaused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
                     </button>
-                    {useNativeScan && (
-                      <button
-                        type="button"
-                        onClick={() => {
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (useNativeScan) {
                           const bridge = getDesktopBridge();
                           if (bridge && activeNativeScanIdRef.current) {
                             void bridge.cancelDriveScan(activeNativeScanIdRef.current);
                             activeNativeScanIdRef.current = null;
                           }
-                          setIsPaused(false);
-                          setIsScanning(false);
-                        }}
-                        className="p-0.5 text-slate-300 hover:text-rose-400"
-                        title="Stop scan"
-                        aria-label="Stop scan"
-                      >
-                        <Square className="w-3 h-3 fill-current" />
-                      </button>
-                    )}
+                        } else {
+                          memoryScanCancelledRef.current = true;
+                          isPausedRef.current = false;
+                        }
+                        setIsPaused(false);
+                        setIsScanning(false);
+                      }}
+                      className="p-0.5 text-slate-300 hover:text-rose-400"
+                      title="Stop scan"
+                      aria-label="Stop scan"
+                    >
+                      <Square className="w-3 h-3 fill-current" />
+                    </button>
                   </span>
                 )}
                 <span>

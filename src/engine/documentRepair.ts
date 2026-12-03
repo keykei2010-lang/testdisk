@@ -570,11 +570,18 @@ export function repairPsdBuffer(raw: Uint8Array): NonMediaRepairResult {
   // Section 3: Layer and Mask Information
   if (pos + (version === 2 ? 8 : 4) <= out.length) {
     const lenSize = version === 2 ? 8 : 4;
-    const layerLen = version === 2 ? readU32BE(out, pos + 4) : readU32BE(out, pos);
+    const layerLen =
+      version === 2
+        ? readU32BE(out, pos) * 4294967296 + readU32BE(out, pos + 4)
+        : readU32BE(out, pos);
     const maxAvail = Math.max(0, out.length - (pos + lenSize));
     if (layerLen > maxAvail) {
-      if (version === 2) writeU32BE(out, pos + 4, maxAvail);
-      else writeU32BE(out, pos, maxAvail);
+      if (version === 2) {
+        writeU32BE(out, pos, Math.floor(maxAvail / 4294967296) >>> 0);
+        writeU32BE(out, pos + 4, maxAvail >>> 0);
+      } else {
+        writeU32BE(out, pos, maxAvail);
+      }
       fixedSections++;
     }
   }
@@ -671,19 +678,39 @@ export function repairPdfBuffer(raw: Uint8Array): NonMediaRepairResult {
   }
 
   const xrefOffset = trimmed.length + 1;
-  const lines: string[] = [
-    '',
-    'xref',
-    `0 ${maxObjNum + 1}`,
-    '0000000000 65535 f ',
-  ];
-  for (let i = 1; i <= maxObjNum; i++) {
-    const rec = objOffsets.get(i);
-    if (rec) {
-      lines.push(`${String(rec.offset).padStart(10, '0')} ${String(rec.gen).padStart(5, '0')} n `);
-    } else {
-      lines.push('0000000000 65535 f ');
+  const sortedNums = Array.from(objOffsets.keys()).sort((a, b) => a - b);
+  const lines: string[] = ['', 'xref'];
+  let idx = 0;
+  if (sortedNums[0] === 1) {
+    let endIdx = 0;
+    while (endIdx + 1 < sortedNums.length && sortedNums[endIdx + 1] === sortedNums[endIdx] + 1) {
+      endIdx++;
     }
+    const count = endIdx + 1;
+    lines.push(`0 ${count + 1}`, '0000000000 65535 f ');
+    for (let j = 0; j <= endIdx; j++) {
+      const n = sortedNums[j];
+      const rec = objOffsets.get(n)!;
+      lines.push(`${String(rec.offset).padStart(10, '0')} ${String(rec.gen).padStart(5, '0')} n `);
+    }
+    idx = endIdx + 1;
+  } else {
+    lines.push('0 1', '0000000000 65535 f ');
+  }
+  while (idx < sortedNums.length) {
+    const startNum = sortedNums[idx];
+    let endIdx = idx;
+    while (endIdx + 1 < sortedNums.length && sortedNums[endIdx + 1] === sortedNums[endIdx] + 1) {
+      endIdx++;
+    }
+    const count = endIdx - idx + 1;
+    lines.push(`${startNum} ${count}`);
+    for (let j = idx; j <= endIdx; j++) {
+      const n = sortedNums[j];
+      const rec = objOffsets.get(n)!;
+      lines.push(`${String(rec.offset).padStart(10, '0')} ${String(rec.gen).padStart(5, '0')} n `);
+    }
+    idx = endIdx + 1;
   }
   const trailerEntries = [`/Size ${maxObjNum + 1}`, `/Root ${rootRef}`];
   if (infoRef) trailerEntries.push(`/Info ${infoRef}`);

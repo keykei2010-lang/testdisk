@@ -460,7 +460,7 @@ export const ExplorerInspector: React.FC<ExplorerInspectorProps> = ({
     a.href = url;
     a.download = outName;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // --- Mode A: Focused File Inspector (Matches Screenshot 1 right pane) ---

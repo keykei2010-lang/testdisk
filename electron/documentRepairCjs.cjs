@@ -376,11 +376,18 @@ function repairPsdCjs(raw) {
   }
   const lSz = version === 2 ? 8 : 4;
   if (pos + lSz <= out.length) {
-    const ll = version === 2 ? out.readUInt32BE(pos + 4) : out.readUInt32BE(pos);
+    const ll =
+      version === 2
+        ? out.readUInt32BE(pos) * 4294967296 + out.readUInt32BE(pos + 4)
+        : out.readUInt32BE(pos);
     const av = Math.max(0, out.length - (pos + lSz));
     if (ll > av) {
-      if (version === 2) out.writeUInt32BE(av >>> 0, pos + 4);
-      else out.writeUInt32BE(av >>> 0, pos);
+      if (version === 2) {
+        out.writeUInt32BE(Math.floor(av / 4294967296) >>> 0, pos);
+        out.writeUInt32BE(av >>> 0, pos + 4);
+      } else {
+        out.writeUInt32BE(av >>> 0, pos);
+      }
       fixed++;
     }
   }
@@ -433,10 +440,39 @@ function repairPdfCjs(raw) {
     return { data: Buffer.concat([trimmed, Buffer.from('\n%%EOF\n', 'ascii')]), note: 'Appended %%EOF trailer to PDF.' };
   }
   const xrefOff = trimmed.length + 1;
-  const lines = ['', 'xref', `0 ${maxObj + 1}`, '0000000000 65535 f '];
-  for (let i = 1; i <= maxObj; i++) {
-    const r = objs.get(i);
-    lines.push(r ? `${String(r.off).padStart(10, '0')} ${String(r.gen).padStart(5, '0')} n ` : '0000000000 65535 f ');
+  const sortedNums = Array.from(objs.keys()).sort((a, b) => a - b);
+  const lines = ['', 'xref'];
+  let idx = 0;
+  if (sortedNums[0] === 1) {
+    let endIdx = 0;
+    while (endIdx + 1 < sortedNums.length && sortedNums[endIdx + 1] === sortedNums[endIdx] + 1) {
+      endIdx++;
+    }
+    const count = endIdx + 1;
+    lines.push(`0 ${count + 1}`, '0000000000 65535 f ');
+    for (let j = 0; j <= endIdx; j++) {
+      const n = sortedNums[j];
+      const r = objs.get(n);
+      lines.push(`${String(r.off).padStart(10, '0')} ${String(r.gen).padStart(5, '0')} n `);
+    }
+    idx = endIdx + 1;
+  } else {
+    lines.push('0 1', '0000000000 65535 f ');
+  }
+  while (idx < sortedNums.length) {
+    const startNum = sortedNums[idx];
+    let endIdx = idx;
+    while (endIdx + 1 < sortedNums.length && sortedNums[endIdx + 1] === sortedNums[endIdx] + 1) {
+      endIdx++;
+    }
+    const count = endIdx - idx + 1;
+    lines.push(`${startNum} ${count}`);
+    for (let j = idx; j <= endIdx; j++) {
+      const n = sortedNums[j];
+      const r = objs.get(n);
+      lines.push(`${String(r.off).padStart(10, '0')} ${String(r.gen).padStart(5, '0')} n `);
+    }
+    idx = endIdx + 1;
   }
   const tr = [`/Size ${maxObj + 1}`, `/Root ${rootRef}`];
   if (infoRef) tr.push(`/Info ${infoRef}`);

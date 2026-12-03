@@ -162,8 +162,7 @@ export const MediaRepairLab: React.FC<MediaRepairLabProps> = ({ onOpenUnknownFil
           detectedExt === 'bin');
       const ext = (keepFilenameContainerExt ? fileExt : detectedExt || fileExt || 'mp4').toLowerCase();
       const diag = diagnoseMediaFile(ext, head);
-      const nativePath =
-        desktop?.getPathForFile?.(file) ?? (file as File & { path?: string }).path;
+      const nativePath = desktop?.getPathForFile?.(file);
 
       staged.push({
         id: `mrl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -390,7 +389,7 @@ export const MediaRepairLab: React.FC<MediaRepairLabProps> = ({ onOpenUnknownFil
       a.href = url;
       a.download = outName;
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       return;
     }
 
@@ -439,7 +438,7 @@ export const MediaRepairLab: React.FC<MediaRepairLabProps> = ({ onOpenUnknownFil
     a.href = url;
     a.download = `${stem}_preview.jpg`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const pendingCount = items.filter(

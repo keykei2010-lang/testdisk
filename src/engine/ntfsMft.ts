@@ -37,6 +37,7 @@ export interface MftDeletedRecord {
   totalClusters: number;
   ntfsCompressed?: boolean;
   ntfsEncrypted?: boolean;
+  runlistTruncated?: boolean;
   reconstructedBytes: Uint8Array;
 }
 
@@ -67,14 +68,16 @@ function decodeUtf16Le(buf: Uint8Array, pos: number, charCount: number): string 
  * Decodes NTFS Mapping Pairs (runlist) for non-resident $DATA attributes
  * into physical (LCN, clusterCount) extents, following RecoveryNtfs.cpp.
  */
+export type NtfsClusterRunList = NtfsClusterRun[] & { truncated?: boolean };
+
 export function decodeNtfsRunlist(
   buf: Uint8Array,
   start: number,
   maxEnd: number,
   lowestVcn: number,
   highestVcn: number,
-): NtfsClusterRun[] {
-  const runs: NtfsClusterRun[] = [];
+): NtfsClusterRunList {
+  const runs: NtfsClusterRunList = [];
   let pos = start;
   let vcn = lowestVcn;
   let lcn = 0;
@@ -86,7 +89,9 @@ export function decodeNtfsRunlist(
     const lenBytes = header & 0x0f;
     const offBytes = (header >> 4) & 0x0f;
     if (lenBytes === 0 || lenBytes > 8 || offBytes > 8 || pos + lenBytes + offBytes > maxEnd) {
-      return [];
+      const empty: NtfsClusterRunList = [];
+      empty.truncated = true;
+      return empty;
     }
 
     let count = 0;
@@ -107,11 +112,20 @@ export function decodeNtfsRunlist(
       }
       pos += offBytes;
       lcn += delta;
-      if (lcn < 0) return [];
+      if (lcn < 0) {
+        const empty: NtfsClusterRunList = [];
+        empty.truncated = true;
+        return empty;
+      }
       runs.push({ lcn, clusterCount: count });
     }
     vcn += count;
-    if (runs.length > 2048 || vcn - 1 > highestVcn + count) break;
+    if (runs.length >= 2048 || vcn - 1 > highestVcn + count) {
+      if (pos < maxEnd && buf[pos] !== 0) {
+        runs.truncated = true;
+      }
+      break;
+    }
   }
 
   return runs;
@@ -137,6 +151,7 @@ export function parseSingleMftRecord(
   runs: NtfsClusterRun[];
   ntfsCompressed?: boolean;
   ntfsEncrypted?: boolean;
+  runlistTruncated?: boolean;
 } | null {
   if (rawRecord.length < 1024) return null;
   if (
@@ -195,6 +210,7 @@ export function parseSingleMftRecord(
   const runFragments: { lowestVcn: number; runs: NtfsClusterRun[] }[] = [];
   let ntfsCompressed = false;
   let ntfsEncrypted = false;
+  let runlistTruncated = false;
 
   while (pos + 16 <= usedBytes) {
     const attrType = dv.getUint32(pos, true);
@@ -230,7 +246,7 @@ export function parseSingleMftRecord(
         if (candidate && spaceRank >= nameScore) {
           nameScore = spaceRank;
           filename = candidate;
-          parentRecord = dv.getUint32(fnBase, true);
+          parentRecord = dv.getUint32(fnBase, true) + dv.getUint16(fnBase + 4, true) * 4294967296;
           const fnModified = filetimeToUnixMs(dv, fnBase + 16);
           if (fnModified !== undefined) modifiedAtMs = fnModified;
           const fnSizeLo = dv.getUint32(fnBase + 48, true);
@@ -260,6 +276,7 @@ export function parseSingleMftRecord(
         }
         if (pos + mpOffset < pos + attrLen) {
           const decoded = decodeNtfsRunlist(work, pos + mpOffset, pos + attrLen, lowestVcn, highestVcn);
+          if (decoded.truncated) runlistTruncated = true;
           if (decoded.length > 0) {
             runFragments.push({ lowestVcn, runs: decoded });
           }
@@ -294,6 +311,7 @@ export function parseSingleMftRecord(
     runs,
     ntfsCompressed,
     ntfsEncrypted,
+    runlistTruncated,
   };
 }
 
@@ -347,10 +365,10 @@ function checkClustersAgainstBitmap(
     if (run.lcn < 0) continue;
     for (let i = 0; i < run.clusterCount; i++) {
       const lcn = run.lcn + i;
-      const byteIdx = lcn >>> 3;
-      const bitMask = 1 << (lcn & 7);
+      const byteIdx = Math.floor(lcn / 8);
+      const bitMask = 1 << (lcn % 8);
       totalClusters++;
-      if (byteIdx < bitmap.length && (bitmap[byteIdx] & bitMask) !== 0) {
+      if (byteIdx >= 0 && byteIdx < bitmap.length && (bitmap[byteIdx] & bitMask) !== 0) {
         overwrittenClusters++;
       }
     }
@@ -548,6 +566,7 @@ export function scanNtfsMftRecordsInBuffer(
       totalClusters,
       ntfsCompressed: parsed.ntfsCompressed,
       ntfsEncrypted: parsed.ntfsEncrypted,
+      runlistTruncated: parsed.runlistTruncated,
       reconstructedBytes,
     });
   }
@@ -631,8 +650,8 @@ export function extractNtfsAllocatedChecker(
     for (const r of regions) {
       if (offset >= r.volStart && offset < r.volEnd) {
         const lcn = Math.floor((offset - r.volStart) / r.clusterBytes);
-        const bIdx = lcn >>> 3;
-        return bIdx < r.bitmap.length && (r.bitmap[bIdx] & (1 << (lcn & 7))) !== 0;
+        const bIdx = Math.floor(lcn / 8);
+        return bIdx >= 0 && bIdx < r.bitmap.length && (r.bitmap[bIdx] & (1 << (lcn % 8))) !== 0;
       }
     }
     return false;

@@ -193,8 +193,14 @@ function detectCodecHint(buf: Uint8Array): 'h264' | 'hevc' | 'auto' {
 }
 
 function isOffsetInsideNonVideoFile(offset: number, nonVideoRanges: { start: number; end: number }[]): boolean {
-  for (const r of nonVideoRanges) {
-    if (offset >= r.start && offset < r.end) return true;
+  let lo = 0;
+  let hi = nonVideoRanges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const rg = nonVideoRanges[mid];
+    if (offset < rg.start) hi = mid - 1;
+    else if (offset >= rg.end) lo = mid + 1;
+    else return true;
   }
   return false;
 }
@@ -258,9 +264,19 @@ export function stitchFragmentedVideosInBuffer(
   const step = Math.max(512, options?.blockSize ?? 512);
   const maxSearch = options?.maxSearchWindowBytes ?? 16 * 1024 * 1024;
 
-  const nonVideoRanges = carvedFiles
+  const sortedNonVid = carvedFiles
     .filter((f) => !VIDEO_EXTS.has(f.extension.toLowerCase()))
-    .map((f) => ({ start: f.offset, end: f.offset + Math.max(step, f.size) }));
+    .map((f) => ({ start: f.offset, end: f.offset + Math.max(step, f.size) }))
+    .sort((a, b) => a.start - b.start);
+  const nonVideoRanges: { start: number; end: number }[] = [];
+  for (const rg of sortedNonVid) {
+    const prev = nonVideoRanges[nonVideoRanges.length - 1];
+    if (prev && rg.start <= prev.end) {
+      if (rg.end > prev.end) prev.end = rg.end;
+    } else {
+      nonVideoRanges.push({ start: rg.start, end: rg.end });
+    }
+  }
 
   const out: CarvedFile[] = [];
   const seenIds = new Set(carvedFiles.map((f) => f.id));
@@ -396,10 +412,24 @@ export function stitchFragmentedVideosInBuffer(
     const relMdat = mdatOffset - initialStart;
     if (!foundMoov && relMdat >= 0 && relMdat + 8 <= stitched.length) {
       const mdatLen = stitched.length - relMdat;
-      stitched[relMdat] = (mdatLen >>> 24) & 0xff;
-      stitched[relMdat + 1] = (mdatLen >>> 16) & 0xff;
-      stitched[relMdat + 2] = (mdatLen >>> 8) & 0xff;
-      stitched[relMdat + 3] = mdatLen & 0xff;
+      const boxHdrVal = readU32BE(stitched, relMdat);
+      if (boxHdrVal === 1 && relMdat + 16 <= stitched.length) {
+        const hi = Math.floor(mdatLen / 4294967296);
+        const lo = mdatLen >>> 0;
+        stitched[relMdat + 8] = (hi >>> 24) & 0xff;
+        stitched[relMdat + 9] = (hi >>> 16) & 0xff;
+        stitched[relMdat + 10] = (hi >>> 8) & 0xff;
+        stitched[relMdat + 11] = hi & 0xff;
+        stitched[relMdat + 12] = (lo >>> 24) & 0xff;
+        stitched[relMdat + 13] = (lo >>> 16) & 0xff;
+        stitched[relMdat + 14] = (lo >>> 8) & 0xff;
+        stitched[relMdat + 15] = lo & 0xff;
+      } else if (mdatLen <= 0xffffffff) {
+        stitched[relMdat] = (mdatLen >>> 24) & 0xff;
+        stitched[relMdat + 1] = (mdatLen >>> 16) & 0xff;
+        stitched[relMdat + 2] = (mdatLen >>> 8) & 0xff;
+        stitched[relMdat + 3] = mdatLen & 0xff;
+      }
     }
 
     // Auto-synthesize moov if stream lacks moov so stitched fragmented video plays immediately!

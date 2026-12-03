@@ -26,6 +26,13 @@ export default tseslint.config(
     },
   },
   {
+    files: ['tests/**/*.ts', 'vite.config.ts'],
+    languageOptions: {
+      ecmaVersion: 2022,
+      globals: globals.node,
+    },
+  },
+  {
     files: ['electron/**/*.cjs'],
     languageOptions: {
       ecmaVersion: 2022,

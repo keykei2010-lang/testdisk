@@ -2735,11 +2735,16 @@ export async function carveDiskBufferAsync(
     }
   }
 
+  const existingIds = new Set(results.map((r) => r.id));
   const stitchedResults = stitchFragmentedVideosInBuffer(diskBytes, results, {
     blockSize: step,
     unallocatedOnly: options.unallocatedOnly,
     allocatedChecker: options.allocatedChecker,
   });
+  const stitchedAdditions = stitchedResults.filter((r) => !existingIds.has(r.id));
+  if (stitchedAdditions.length > 0) {
+    pendingBatch.push(...stitchedAdditions);
+  }
 
   flushBatch();
   onProgress({
